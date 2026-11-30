@@ -12,6 +12,7 @@ All positions in tool arguments and `mesh_get_topology` are Blender `[x, y, z]`.
 5. `mesh_get_topology` — verify faces, edges, Euler characteristic.
 6. `modifier_add` — non-destructive Mirror, Array, Solidify, Bevel or Subsurf.
 7. `view_screenshot` — verify visually; `scene_undo` steps back one operation.
+8. `scene_export` — write glTF/GLB, OBJ+MTL or FBX; `scene_get_polycount` verifies the counts.
 
 ## Selection
 `mesh_select` takes `mode` = vertex|edge|face and `by` = all|none|index|linked|loop|material|facing|boundary|sharp|non_manifold|box.

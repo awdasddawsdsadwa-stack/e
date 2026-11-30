@@ -57,6 +57,9 @@ pub const TOOLS: &[&str] = &[
     "modifier_apply",
     "material_set",
     "material_generate_texture",
+    "scene_get_polycount",
+    "scene_get_materials",
+    "scene_export",
     "rig_create",
     "rig_add_bone",
     "rig_bind",
@@ -66,6 +69,60 @@ pub const TOOLS: &[&str] = &[
 
 pub fn is_tool(name: &str) -> bool {
     TOOLS.contains(&name)
+}
+
+/// Names used by Blender MCP servers, accepted as compatibility aliases but not
+/// advertised by tools/list (the canonical tools are advertised instead).
+pub const ALIASES: &[&str] = &[
+    "get_scene_info",
+    "get_object_info",
+    "create_object",
+    "modify_object",
+    "delete_object",
+    "select_object",
+    "set_material",
+    "get_modeling_guide",
+    "get_polycount",
+    "get_materials",
+    "apply_material",
+    "generate_procedural_texture",
+    "get_mesh_topology",
+    "transform_object",
+    "set_dimensions",
+    "undo",
+    "redo",
+    "save_blend_file",
+];
+
+pub fn handles(name: &str) -> bool {
+    is_tool(name) || ALIASES.contains(&name)
+}
+
+/// Blender MCP clients use different argument names for the same object tools.
+fn translated_params(params: &Value) -> Value {
+    let mut out = params.clone();
+    let map = [
+        ("object_name", "name"),
+        ("position", "location"),
+        ("euler", "rotation_euler"),
+        ("type", "primitive"),
+        ("color", "base_color"),
+        ("texture_type", "pattern"),
+        ("resolution", "size"),
+    ];
+    for (from, to) in map {
+        if let Some(value) = out.get(from).cloned() {
+            if out.get(to).is_none() {
+                out[to] = value;
+            }
+        }
+    }
+    if let Some(rotation) = out.get("rotation").and_then(Value::as_array) {
+        if rotation.len() == 3 && out.get("rotation_euler").is_none() {
+            out["rotation_euler"] = json!(rotation);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,10 +1684,37 @@ fn material_set(
 ) -> Result<Value, String> {
     let id = resolve_node(scene, params)?;
     ensure_mesh(scene, id)?;
+    let texture_path = params
+        .get("texture_path")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let texture = match &texture_path {
+        Some(path) => Some(crate::texture::from_image_file(path, None).map_err(|error| {
+            format!("material_set could not load \"{path}\": {error}. Check the file path and use a PNG or JPEG.")
+        })?),
+        None => None,
+    };
+    let texture_slot = params
+        .get("texture_slot")
+        .and_then(Value::as_str)
+        .unwrap_or("albedo")
+        .to_string();
     mutate(scene, history, record, |scene| {
         let material = scene
             .material_mut(id)
             .ok_or_else(|| "Object is not a mesh.".to_string())?;
+        if let Some(tex) = texture {
+            match texture_slot.as_str() {
+                "albedo" | "base_color" => material.albedo = Some(tex),
+                "roughness" => material.roughness_map = Some(tex),
+                "normal" => material.normal_map = Some(tex),
+                other => {
+                    return Err(format!(
+                        "Unknown texture_slot \"{other}\"; use albedo, roughness or normal."
+                    ))
+                }
+            }
+        }
         if let Some(color) = array4(params, "base_color") {
             material.base_color = color;
         }
@@ -2017,6 +2101,104 @@ fn run_operations(
 }
 
 // ---------------------------------------------------------------------------
+// Compatibility with Blender MCP helpers and export
+// ---------------------------------------------------------------------------
+
+fn scene_polycount(scene: &Scene) -> Result<Value, String> {
+    let mut objects = Vec::new();
+    let mut totals = json!({"objects": 0, "vertices": 0, "edges": 0, "faces": 0, "triangles": 0});
+    for node in &scene.nodes {
+        let Some(entry) = scene.mesh_entry(node.id) else { continue };
+        let stats = entry.bmesh.stats();
+        totals["objects"] = json!(totals["objects"].as_u64().unwrap_or(0) + 1);
+        for (key, value) in [
+            ("vertices", stats.verts),
+            ("edges", stats.edges),
+            ("faces", stats.faces),
+            ("triangles", stats.tris),
+        ] {
+            totals[key] = json!(totals[key].as_u64().unwrap_or(0) + value as u64);
+        }
+        objects.push(json!({
+            "id": node.id,
+            "name": node.name,
+            "vertices": stats.verts,
+            "edges": stats.edges,
+            "faces": stats.faces,
+            "triangles": stats.tris,
+            "modifiers": entry.modifiers.len(),
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "summary": format!(
+            "{} mesh object(s), {} vertices, {} edges, {} faces, {} triangles",
+            totals["objects"], totals["vertices"], totals["edges"], totals["faces"], totals["triangles"]
+        ),
+        "totals": totals,
+        "objects": objects,
+        "mesh": scene.selected.map(|id| mesh_info_json(scene, id)).unwrap_or(Value::Null),
+        "selection": scene.selected
+            .and_then(|id| scene.mesh_entry(id))
+            .map(|entry| selection_json(&entry.bmesh))
+            .unwrap_or(Value::Null),
+        "warnings": [],
+        "next_steps": ["mesh_get_topology", "scene_export"],
+    }))
+}
+
+fn scene_materials(scene: &Scene) -> Result<Value, String> {
+    let materials: Vec<Value> = scene
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            NodeKind::Mesh { material, .. } => Some(json!({
+                "object_id": node.id,
+                "object": node.name,
+                "material": material.summary_json(),
+            })),
+            _ => None,
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "summary": format!("{} material slot(s) across {} mesh object(s)", materials.len(), materials.len()),
+        "materials": materials,
+        "mesh": scene.selected.map(|id| mesh_info_json(scene, id)).unwrap_or(Value::Null),
+        "selection": scene.selected
+            .and_then(|id| scene.mesh_entry(id))
+            .map(|entry| selection_json(&entry.bmesh))
+            .unwrap_or(Value::Null),
+        "warnings": [],
+        "next_steps": ["material_set", "material_generate_texture", "scene_export"],
+    }))
+}
+
+fn scene_export_tool(scene: &Scene, params: &Value) -> Result<Value, String> {
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "scene_export needs a \"path\", for example \"C:/models/forge_scene.glb\".".to_string())?;
+    let format = params.get("format").and_then(Value::as_str).unwrap_or("");
+    let report = crate::exporter::export(scene, path, format)?;
+    Ok(json!({
+        "ok": true,
+        "summary": format!(
+            "Exported {} object(s) / {} triangle(s) to {} ({}, {} bytes)",
+            report.objects, report.triangles, report.path, report.format.as_str(), report.bytes
+        ),
+        "export": report.summary_json(),
+        "mesh": scene.selected.map(|id| mesh_info_json(scene, id)).unwrap_or(Value::Null),
+        "selection": scene.selected
+            .and_then(|id| scene.mesh_entry(id))
+            .map(|entry| selection_json(&entry.bmesh))
+            .unwrap_or(Value::Null),
+        "warnings": report.warnings,
+        "next_steps": ["scene_get_polycount", "view_screenshot"],
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 
@@ -2091,6 +2273,37 @@ fn dispatch_inner(
         "rig_bind" => rig_bind(scene, history, record, params),
         "rig_pose" => rig_pose(scene, history, record, params),
         "run_operations" => run_operations(scene, history, record, params, texture_limit),
-        other => Err(format!("Unknown tool: {other}")),
+        "scene_get_polycount" | "get_polycount" => scene_polycount(scene),
+        "scene_get_materials" | "get_materials" => scene_materials(scene),
+        "scene_export" => scene_export_tool(scene, params),
+        // Blender MCP compatibility aliases. They are accepted over tools/call
+        // but not advertised; tools/list shows only canonical names.
+        "get_scene_info" => scene_get_info(scene),
+        "get_object_info" => object_get_info(scene, &translated_params(params)),
+        "create_object" => object_create(scene, history, record, &translated_params(params)),
+        "modify_object" | "transform_object" => {
+            object_modify(scene, history, record, &translated_params(params))
+        }
+        "delete_object" => object_delete(scene, history, record, &translated_params(params)),
+        "select_object" => object_select(scene, history, record, &translated_params(params)),
+        "set_material" | "apply_material" => {
+            material_set(scene, history, record, &translated_params(params))
+        }
+        "generate_procedural_texture" => {
+            material_generate_texture(scene, history, record, &translated_params(params), texture_limit)
+        }
+        "get_modeling_guide" => mesh_guide(scene, params),
+        "get_mesh_topology" => mesh_get_topology(scene, &translated_params(params)),
+        "set_dimensions" => object_modify(scene, history, record, &translated_params(params)),
+        "undo" => dispatch_inner(scene, history, texture_limit, "scene_undo", &json!({}), record),
+        "redo" => Err(
+            "Forge undo is one-directional and has no redo. Rebuild the edit with run_operations, or call scene_get_info to inspect the current state.".into(),
+        ),
+        "save_blend_file" => Err(
+            "Forge cannot write .blend files. Call scene_export with format=\"glb\" (or \"gltf\", \"obj\", \"fbx\") to write an interchange file.".into(),
+        ),
+        other => Err(format!(
+            "Unknown tool \"{other}\". Call tools/list for the advertised tools, or check docs/DEVIATIONS.md for Blender MCP compatibility aliases."
+        )),
     }
 }

@@ -628,6 +628,8 @@ fn tool_definitions() -> Vec<Value> {
                 ("base_color", vec4_p("Linear RGBA base colour.", "linear RGBA", [0.72, 0.74, 0.78, 1.0], 0.0, 1.0, [0.8, 0.2, 0.2, 1.0])),
                 ("roughness", number_p("PBR roughness.", "0..1", 0.75, 0.0, 1.0, 0.5)),
                 ("metallic", number_p("PBR metallic.", "0..1", 0.0, 0.0, 1.0, 0.0)),
+                ("texture_path", text_p("Optional PNG/JPEG file to load into a texture slot; images are clamped to the GPU-safe limit.", None, "C:/textures/wood.png")),
+                ("texture_slot", enum_p("Slot for texture_path.", &["albedo", "roughness", "normal"], "albedo", "albedo")),
             ], &[], json!({"name": "Cube", "base_color": [0.8, 0.2, 0.2, 1.0], "roughness": 0.5}),
         ),
         tool(
@@ -715,6 +717,25 @@ fn tool_definitions() -> Vec<Value> {
             ], &[], json!({"armature": "Armature", "bone": "Spine", "rotation_euler": [0.0, 0.0, 0.3]}),
         ),
         tool(
+            "scene_get_polycount", "Read polygon counts",
+            "Report vertex, edge, face and triangle totals for every mesh object. Blender equivalent: counting bpy.data.meshes polygons and loops. Use before export or to check modeling progress. Returns aggregate totals and a per-object breakdown.",
+            true, false, true, params![], &[], json!({}),
+        ),
+        tool(
+            "scene_get_materials", "List materials",
+            "List each mesh object's PBR material values and texture slots. Blender equivalent: bpy.data.materials and Principled BSDF inputs. Use to verify material assignments before rendering or export. Returns one summary per mesh object.",
+            true, false, true, params![], &[], json!({}),
+        ),
+        tool(
+            "scene_export", "Export the scene",
+            "Write the evaluated scene to glTF 2.0 (.gltf/.glb), OBJ+MTL or ASCII FBX on disk. Blender equivalent: bpy.ops.export_scene.gltf / export_scene.obj / export_scene.fbx. Use to hand a finished model to another application. Returns the path, format, byte count and object/triangle totals.",
+            false, false, true,
+            params![
+                ("path", text_p("Destination file path; the extension selects the format when format is omitted.", None, "C:/models/forge_scene.glb")),
+                ("format", enum_p("Export format; an empty value uses the file extension.", &["", "gltf", "glb", "obj", "fbx"], "", "glb")),
+            ], &["path"], json!({"path": "forge_export_example.glb", "format": "glb"}),
+        ),
+        tool(
             "run_operations", "Run an atomic batch",
             "Run several tools in order as a single atomic operation and one undo step. Blender equivalent: a Python bpy script wrapped in one undo push. Use for repeatable multi-step modeling. Returns each step's summary and the final mesh.",
             false, false, false,
@@ -752,9 +773,13 @@ async fn call_tool(params: Value, tx: &CommandSender) -> Result<Value, (i64, Str
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    if !known.contains(&name.as_str()) {
+    let legacy = ["view_screenshot", "get_viewport_screenshot", "render_viewport_snapshot"];
+    if !known.contains(&name.as_str())
+        && !crate::api::ALIASES.contains(&name.as_str())
+        && !legacy.contains(&name.as_str())
+    {
         return Ok(tool_error(&format!(
-            "Unknown tool \"{name}\". Call tools/list for the 35 available tools."
+            "Unknown tool \"{name}\". Call tools/list for the advertised tools, or check docs/DEVIATIONS.md for Blender MCP compatibility aliases."
         )));
     }
 
@@ -830,7 +855,7 @@ mod tests {
             .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 35, "expected 35 tools, got {names:?}");
+        assert_eq!(names.len(), 38, "expected 38 tools, got {names:?}");
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -954,6 +979,31 @@ mod tests {
             assert!(result.is_ok(), "{name} example failed: {:?}", result.err());
             let value = result.unwrap();
             assert_eq!(value["ok"], true, "{name} example did not return ok: {value}");
+            if name == "scene_export" {
+                let _ = std::fs::remove_file("forge_export_example.glb");
+            }
         }
+    }
+
+    #[test]
+    fn blender_mcp_compatibility_aliases_work() {
+        let mut scene = Scene::new();
+        let mut history = History::default();
+        let cases: Vec<(&str, Value)> = vec![
+            ("get_scene_info", json!({})),
+            ("create_object", json!({"type": "cube", "object_name": "Cube"})),
+            ("get_object_info", json!({"object_name": "Cube"})),
+            ("get_polycount", json!({})),
+            ("get_materials", json!({})),
+            ("set_material", json!({"object_name": "Cube", "color": [0.9, 0.1, 0.1, 1.0]})),
+            ("get_modeling_guide", json!({})),
+        ];
+        for (tool, arguments) in cases {
+            let result = crate::api::dispatch(&mut scene, &mut history, 4096, tool, &arguments);
+            assert!(result.is_ok(), "{tool} alias failed: {:?}", result.err());
+            assert_eq!(result.unwrap()["ok"], true, "{tool} alias did not return ok");
+        }
+        let error = crate::api::dispatch(&mut scene, &mut history, 4096, "save_blend_file", &json!({}));
+        assert!(error.unwrap_err().contains("scene_export"));
     }
 }

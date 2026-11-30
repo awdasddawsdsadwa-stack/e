@@ -7,6 +7,7 @@ mod capabilities;
 mod api;
 mod bmesh;
 mod convention;
+mod exporter;
 mod ipc;
 mod mesh_ops;
 mod mcp;
@@ -434,7 +435,7 @@ fn build_model(
 
 fn handle_command(command: AppCommand, scene: &mut Scene, history: &mut History, texture_limit: u32) {
     eprintln!("[forge] MCP command #{}: {}", command.id, command.method);
-    if crate::api::is_tool(&command.method) {
+    if crate::api::handles(&command.method) {
         let result = crate::api::dispatch(
             scene,
             history,

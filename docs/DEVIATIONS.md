@@ -78,9 +78,43 @@ behaviour has not been verified and should not be assumed to match.
   GPU upload, as required by the OpenGL 3.3 target.
 - glTF conversion lives in `bmesh.rs` for import/export in code; no MCP tool exposes it.
 
+## Export
+
+- `scene_export` writes glTF 2.0 (`.gltf` with an embedded base64 buffer, or binary `.glb`),
+  OBJ+MTL and ASCII FBX. The evaluated mesh (modifier stack applied) is exported as
+  triangles, with node translation/rotation/scale.
+- glTF and OBJ use Y-up (the glTF and Blender-OBJ default); FBX uses Blender's Z-up.
+- glTF exports PBR factors only — material textures are not written as image files. OBJ
+  writes a companion `.mtl` with colours and shininess; texture maps are not referenced.
+- ASCII FBX is structurally written (geometry, normals, UVs, model transforms, connections)
+  but **Blender import has not been verified** in this build. Use glTF/GLB when fidelity
+  matters.
+- Forge cannot write `.blend` files; `save_blend_file` returns an actionable error pointing
+  at `scene_export`.
+
+## Blender MCP compatibility
+
+- Older Blender-MCP names are accepted over `tools/call` as aliases and translated to the
+  canonical tools: `get_scene_info`, `get_object_info`, `create_object`, `modify_object`,
+  `delete_object`, `select_object`, `set_material`, `apply_material`,
+  `generate_procedural_texture`, `get_modeling_guide`, `get_polycount`, `get_materials`,
+  `get_mesh_topology`, `transform_object`, `set_dimensions`, `undo`, plus the screenshot
+  aliases `get_viewport_screenshot` and `render_viewport_snapshot`. Aliases are not
+  advertised by `tools/list`, so no duplicate tools exist.
+- Current Blender-MCP's `execute_blender_code` has no equivalent: Forge has no Python
+  runtime. `run_operations` is the typed, atomic substitute.
+- `look` is partially covered by `view_screenshot`: one numpad/current view per call, with
+  Lit/Unlit/Wireframe shading controlled in the UI. There is no auto-framed multi-view
+  sheet, X-ray mode, animation strip, or image-file viewer tool.
+- Cloud-backed features (Poly Haven, Sketchfab, Poly Pizza, Meshy, Tripo, Hyper3D,
+  Hunyuan3D, World Labs, Nano Banana, MiniMax H3), `generate_3d`, `generate_image`,
+  `generate_video`, `search_assets`, `import_asset`, `get_addon_status`, telemetry toggles
+  and trajectory feedback are **not implemented** — they require external accounts,
+  network services or Blender internals that do not apply to Forge.
+- `redo` is not supported; undo is one-directional.
+
 ## Not implemented
 
 - UV unwrapping, painting, sculpting, boolean modifiers, shape keys, constraints,
   simulation, Grease Pencil, node materials and Blender's Python API.
-- Undo is one-directional: `scene_undo` is advertised; there is no `redo` tool.
 - No object duplication, light creation, or scene collection management is advertised.

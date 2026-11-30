@@ -52,8 +52,9 @@ Example MCP handshake:
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"object_create","arguments":{"primitive":"cube","name":"Cube"}}}
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_select","arguments":{"name":"Cube","mode":"face","by":"facing","direction":[0,0,1]}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_extrude_region","arguments":{"name":"Cube","translate":[0,0,1]}}}
-{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_get_info","arguments":{}}}
-{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_get_polycount","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"scene_export","arguments":{"path":"forge_scene.glb","format":"glb"}}}
+{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}
 ```
 
 ### Conventions
@@ -64,16 +65,20 @@ radians, XYZ Euler**, with face selection by meaning (`mesh_select` with `by:"fa
 single conversion point. Camera views use numpad names such as `numpad1` (front),
 `numpad3` (right) and `numpad7` (top).
 
-### Tool groups (35 tools)
+### Tool groups (38 tools)
 
-- **Scene (3)**: `scene_get_info`, `scene_undo`, `scene_clear`
+- **Scene (6)**: `scene_get_info`, `scene_undo`, `scene_clear`, `scene_get_polycount`, `scene_get_materials`, `scene_export`
 - **Object (5)**: `object_get_info`, `object_create`, `object_modify`, `object_delete`, `object_select`
 - **Mesh (16)**: `mesh_create_from_faces`, `mesh_get_topology`, `mesh_select`, `mesh_extrude_region`, `mesh_inset`, `mesh_bevel`, `mesh_loopcut`, `mesh_subdivide`, `mesh_remove_doubles`, `mesh_dissolve`, `mesh_delete`, `mesh_bridge_edge_loops`, `mesh_fill`, `mesh_normals`, `mesh_shade`, `mesh_get_modeling_guide`
 - **Modifier (3)**: `modifier_add`, `modifier_remove`, `modifier_apply`
-- **Material (2)**: `material_set`, `material_generate_texture`
+- **Material (2)**: `material_set` (including PNG/JPEG loading via `texture_path`), `material_generate_texture`
 - **View (1)**: `view_screenshot`
 - **Rig (4)**: `rig_create`, `rig_add_bone`, `rig_bind`, `rig_pose`
 - **Batch (1)**: `run_operations`
+
+Older Blender-MCP names (`get_scene_info`, `create_object`, `set_material`, `get_polycount`,
+`get_viewport_screenshot`, …) are accepted as compatibility aliases over `tools/call` but are
+not advertised, so there are no duplicate tools. See `docs/DEVIATIONS.md`.
 
 Wait — that list is 3+5+16+3+2+1+4+1 = 35? Mesh list count: create_from_faces(1), get_topology(2), select(3), extrude(4), inset(5), bevel(6), loopcut(7), subdivide(8), remove_doubles(9), dissolve(10), delete(11), bridge(12), fill(13), normals(14), shade(15), guide(16). So 16 mesh tools. Total 3+5+16+3+2+1+4+1 = 35. Correct. But header says Mesh (17) — fix to 16.
 
@@ -81,6 +86,14 @@ Every tool exposes a title, annotations, a typed `inputSchema` with units/defaul
 an `outputSchema`, and a one-line summary in `structuredContent`. Mutating tools return
 `{ok, summary, mesh, selection, warnings, next_steps}` with real vertex/edge/face counts.
 `run_operations` applies a list of tools as one atomic undo step.
+
+### Export
+
+`scene_export` writes the evaluated mesh (modifiers applied) to `gltf`, `glb`, `obj`+`mtl`
+or ASCII `fbx`; the format is inferred from the file extension unless `format` is given.
+glTF/GLB and OBJ use the glTF/Blender Y-up convention, FBX uses Blender's Z-up.
+glTF/GLB/OBJ output is structurally tested; ASCII FBX import in Blender has not been
+verified, and textures are not embedded in OBJ/FBX. `.blend` files cannot be written.
 
 Agents should call `mesh_get_modeling_guide` (or read the `forge://guide/modeling`
 resource) first. It documents the selection-first workflow:
