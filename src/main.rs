@@ -4,9 +4,11 @@
 //! thread runs the stdio MCP server and forwards tool calls here over channels.
 
 mod capabilities;
+mod bmesh;
 mod ipc;
 mod mesh_ops;
 mod mcp;
+mod primitives;
 mod render;
 mod rig;
 mod scene;
