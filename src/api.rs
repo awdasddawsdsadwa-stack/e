@@ -21,7 +21,7 @@ use crate::scene::{
 use crate::texture::{self, Pattern as TexturePattern, TextureOptions};
 use glam::Vec3;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MODELING_GUIDE: &str = include_str!("../docs/MODELING_GUIDE.md");
 
@@ -60,6 +60,9 @@ pub const TOOLS: &[&str] = &[
     "scene_get_polycount",
     "scene_get_materials",
     "scene_export",
+    "asset_search",
+    "asset_import",
+    "execute_forge_code",
     "rig_create",
     "rig_add_bone",
     "rig_bind",
@@ -620,7 +623,7 @@ fn primitive_options(params: &Value) -> PrimitiveOptions {
     options
 }
 
-fn insert_mesh_node(
+pub(crate) fn insert_mesh_node(
     scene: &mut Scene,
     mesh: BMesh,
     name: String,
@@ -2199,6 +2202,118 @@ fn scene_export_tool(scene: &Scene, params: &Value) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Assets and Forge code
+// ---------------------------------------------------------------------------
+
+fn asset_search_tool(_scene: &Scene, params: &Value) -> Result<Value, String> {
+    crate::assets::search(params)
+}
+
+fn asset_import_tool(
+    scene: &mut Scene,
+    history: &mut History,
+    record: bool,
+    params: &Value,
+) -> Result<Value, String> {
+    mutate(scene, history, record, |scene| {
+        let report = crate::assets::import(scene, params)?;
+        let warnings: Vec<String> = report["warnings"]
+            .as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let id = scene.selected;
+        Ok(json!({
+            "ok": true,
+            "summary": report["summary"].clone(),
+            "import": report,
+            "mesh": id.map(|id| mesh_info_json(scene, id)).unwrap_or(Value::Null),
+            "selection": id
+                .and_then(|id| scene.mesh_entry(id))
+                .map(|entry| selection_json(&entry.bmesh))
+                .unwrap_or(Value::Null),
+            "warnings": warnings,
+            "next_steps": ["scene_get_polycount", "view_screenshot", "scene_export"],
+        }))
+    })
+}
+
+fn execute_forge_code_tool(
+    scene: &mut Scene,
+    history: &mut History,
+    record: bool,
+    texture_limit: u32,
+    params: &Value,
+) -> Result<Value, String> {
+    let code = params
+        .get("code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "execute_forge_code needs \"code\": one Forge tool call per line, for example `object_create({\"primitive\":\"cube\"})`.".to_string()
+        })?;
+    let steps = crate::script::parse(code)?;
+    let snapshot = scene.clone();
+    let mut variables: HashMap<String, Value> = HashMap::new();
+    let mut results = Vec::with_capacity(steps.len());
+    for (index, step) in steps.iter().enumerate() {
+        if [
+            "run_operations",
+            "execute_forge_code",
+            "scene_undo",
+            "undo",
+            "redo",
+        ]
+        .contains(&step.tool.as_str())
+        {
+            *scene = snapshot;
+            return Err(format!(
+                "Script step {} (\"{}\") changes history and cannot run inside execute_forge_code.",
+                index + 1,
+                step.tool
+            ));
+        }
+        let arguments = match crate::script::resolve(&step.arguments, &variables) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                *scene = snapshot;
+                return Err(format!("Script step {} failed: {error}", index + 1));
+            }
+        };
+        let value = match dispatch_inner(scene, history, texture_limit, &step.tool, &arguments, false) {
+            Ok(value) => value,
+            Err(error) => {
+                *scene = snapshot;
+                return Err(format!("Script step {} ({}) failed: {error}", index + 1, step.tool));
+            }
+        };
+        if let Some(name) = &step.variable {
+            variables.insert(name.clone(), value.clone());
+        }
+        results.push(json!({
+            "step": index + 1,
+            "tool": step.tool,
+            "summary": value.get("summary").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    if record {
+        history.push(&snapshot);
+    }
+    let id = scene.selected;
+    Ok(json!({
+        "ok": true,
+        "summary": format!("Executed {} Forge tool call(s)", results.len()),
+        "results": results,
+        "variables": Value::Object(variables.into_iter().collect()),
+        "mesh": id.map(|id| mesh_info_json(scene, id)).unwrap_or(Value::Null),
+        "selection": id
+            .and_then(|id| scene.mesh_entry(id))
+            .map(|entry| selection_json(&entry.bmesh))
+            .unwrap_or(Value::Null),
+        "warnings": [],
+        "next_steps": ["scene_get_info", "mesh_get_topology", "view_screenshot"],
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 
@@ -2276,6 +2391,11 @@ fn dispatch_inner(
         "scene_get_polycount" | "get_polycount" => scene_polycount(scene),
         "scene_get_materials" | "get_materials" => scene_materials(scene),
         "scene_export" => scene_export_tool(scene, params),
+        "asset_search" => asset_search_tool(scene, params),
+        "asset_import" => asset_import_tool(scene, history, record, params),
+        "execute_forge_code" => {
+            execute_forge_code_tool(scene, history, record, texture_limit, params)
+        }
         // Blender MCP compatibility aliases. They are accepted over tools/call
         // but not advertised; tools/list shows only canonical names.
         "get_scene_info" => scene_get_info(scene),

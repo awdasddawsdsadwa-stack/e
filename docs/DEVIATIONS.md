@@ -101,16 +101,24 @@ behaviour has not been verified and should not be assumed to match.
   `get_mesh_topology`, `transform_object`, `set_dimensions`, `undo`, plus the screenshot
   aliases `get_viewport_screenshot` and `render_viewport_snapshot`. Aliases are not
   advertised by `tools/list`, so no duplicate tools exist.
-- Current Blender-MCP's `execute_blender_code` has no equivalent: Forge has no Python
-  runtime. `run_operations` is the typed, atomic substitute.
+- Current Blender-MCP's `execute_blender_code` is partially covered by `execute_forge_code`.
+  Forge has no Python/bpy runtime: the tool runs a small typed language of Forge tool calls
+  (`tool({...})` per line, `let` bindings and `$var.path` references) as one atomic undo step.
+  It cannot run arbitrary Python, import Blender modules or define functions/loops.
+- `search_assets` and `import_asset` are covered by `asset_search` (`polyhaven` — public CC0
+  API, no key — or `local`) and `asset_import` (`.obj`, `.gltf`, `.glb`, Poly Haven models).
+  Live Poly Haven calls require network access and are not exercised by CI; parsing,
+  local search and local import are unit-tested. Imported assets are geometry only: textures
+  and PBR maps are not downloaded or wired into materials, and node transforms in glTF are
+  ignored. `Sketchfab` and `Poly Pizza` sources require API keys and are not implemented.
 - `look` is partially covered by `view_screenshot`: one numpad/current view per call, with
   Lit/Unlit/Wireframe shading controlled in the UI. There is no auto-framed multi-view
   sheet, X-ray mode, animation strip, or image-file viewer tool.
-- Cloud-backed features (Poly Haven, Sketchfab, Poly Pizza, Meshy, Tripo, Hyper3D,
-  Hunyuan3D, World Labs, Nano Banana, MiniMax H3), `generate_3d`, `generate_image`,
-  `generate_video`, `search_assets`, `import_asset`, `get_addon_status`, telemetry toggles
-  and trajectory feedback are **not implemented** — they require external accounts,
-  network services or Blender internals that do not apply to Forge.
+- Cloud-backed generators (Meshy, Tripo, Hyper3D, Hunyuan3D, World Labs, Nano Banana,
+  MiniMax H3), `generate_3d`, `generate_image`, `generate_video`, Sketchfab/Poly Pizza asset
+  sources, `get_addon_status`, telemetry toggles and trajectory feedback are **not
+  implemented** — they require external accounts, network services or Blender internals that
+  do not apply to Forge. Poly Haven search/import is the one public, key-free library wired up.
 - `redo` is not supported; undo is one-directional.
 
 ## Not implemented

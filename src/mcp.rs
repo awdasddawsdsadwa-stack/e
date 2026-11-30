@@ -736,6 +736,42 @@ fn tool_definitions() -> Vec<Value> {
             ], &["path"], json!({"path": "forge_export_example.glb", "format": "glb"}),
         ),
         tool(
+            "asset_search", "Search assets",
+            "Search Poly Haven's public CC0 library (models, textures, HDRIs) or a local directory of models/textures. Blender equivalent: the asset-browser search used by third-party Blender MCP servers. Use to find props, materials or environments before importing. Returns ranked results with ids, URLs, thumbnails and licence, or local file paths.",
+            true, false, true,
+            params![
+                ("source", enum_p("Asset library to search.", &["polyhaven", "local"], "polyhaven", "local")),
+                ("query", text_p("Case-insensitive text match on name, id, tags and description.", None, "chair")),
+                ("asset_type", enum_p("Poly Haven asset type.", &["all", "models", "textures", "hdris"], "models", "models")),
+                ("category", text_p("Poly Haven category filter.", None, "furniture")),
+                ("path", text_p("Directory to scan when source=\"local\".", Some("assets"), "assets")),
+                ("limit", int_p("Maximum number of results.", "assets", 20, 1, 100, 5)),
+            ], &[], json!({"source": "local", "path": "assets", "limit": 5}),
+        ),
+        tool(
+            "asset_import", "Import an asset",
+            "Import a local .obj/.gltf/.glb file or a Poly Haven model into the scene as editable BMesh objects. Blender equivalent: bpy.ops.import_scene.obj / gltf and an asset-library import. Use after asset_search to add geometry you did not model yourself. Returns new object ids, vertex/face counts and attribution warnings.",
+            false, false, false,
+            params![
+                ("source", enum_p("Where the asset comes from.", &["local", "polyhaven"], "local", "local")),
+                ("path", text_p("Local asset file path.", None, "assets/example_quad.obj")),
+                ("id", text_p("Poly Haven asset id from asset_search.", None, "ArmChair_01")),
+                ("resolution", enum_p("Poly Haven texture/LOD resolution.", &["1k", "2k", "4k"], "1k", "1k")),
+                ("name", text_p("Optional name for the imported object.", None, "Prop")),
+                ("location", vec3_p("Blender-space position for the imported object.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+                ("target_size", number_p("Scale the largest bounding-box dimension to this size; 0 keeps original scale.", "metres", 0.0, 0.0, 10000.0, 2.0)),
+            ], &[], json!({"source": "local", "path": "assets/example_quad.obj"}),
+        ),
+        tool(
+            "execute_forge_code", "Run a Forge script",
+            "Run a small typed script: one Forge tool call per line, with optional `let name = tool({...})` bindings and `$name.field` references. Blender equivalent: execute_blender_code in third-party Blender MCP servers, but Forge has no Python runtime. Use when a task needs more control than run_operations. Returns each step's summary, bound variables and the final mesh.",
+            false, false, false,
+            params![
+                ("code", json!({"type": "string", "description": "Script text. Unit: tool calls. Default: required. Range: 1..100 lines. Example: object_create({\"primitive\":\"cube\"}).", "examples": ["let made = object_create({\"primitive\":\"cube\"})\nmesh_get_topology({\"name\":\"$made.object.name\"})"]})),
+            ], &["code"],
+            json!({"code": "object_create({\"primitive\":\"cube\",\"name\":\"Cube\"})\nmesh_get_topology({\"name\":\"Cube\"})"}),
+        ),
+        tool(
             "run_operations", "Run an atomic batch",
             "Run several tools in order as a single atomic operation and one undo step. Blender equivalent: a Python bpy script wrapped in one undo push. Use for repeatable multi-step modeling. Returns each step's summary and the final mesh.",
             false, false, false,
@@ -855,7 +891,7 @@ mod tests {
             .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names.len(), 38, "expected 38 tools, got {names:?}");
+        assert_eq!(names.len(), 41, "expected 41 tools, got {names:?}");
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -983,6 +1019,25 @@ mod tests {
                 let _ = std::fs::remove_file("forge_export_example.glb");
             }
         }
+    }
+
+    #[test]
+    fn forge_code_script_runs_and_rolls_back() {
+        let mut scene = Scene::new();
+        let mut history = History::default();
+        let before = scene.nodes.len();
+        let code = "let made = object_create({\"primitive\":\"cube\",\"name\":\"Cube\"})\nmesh_select({\"name\":\"$made.object.name\",\"mode\":\"face\",\"by\":\"all\"})\nmesh_get_topology({\"name\":\"$made.object.name\"})";
+        let result = crate::api::dispatch(&mut scene, &mut history, 4096, "execute_forge_code", &json!({"code": code})).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["results"].as_array().unwrap().len(), 3);
+        assert!(result["variables"]["made"]["object"]["name"].is_string());
+
+        let mut scene = Scene::new();
+        let mut history = History::default();
+        let bad = "object_create({\"primitive\":\"cube\"})\nobject_get_info({\"name\":\"DoesNotExist\"})";
+        let error = crate::api::dispatch(&mut scene, &mut history, 4096, "execute_forge_code", &json!({"code": bad}));
+        assert!(error.is_err());
+        assert_eq!(scene.nodes.len(), before);
     }
 
     #[test]

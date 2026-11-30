@@ -5,6 +5,7 @@
 
 mod capabilities;
 mod api;
+mod assets;
 mod bmesh;
 mod convention;
 mod exporter;
@@ -15,6 +16,7 @@ mod operators;
 mod primitives;
 mod render;
 mod rig;
+mod script;
 mod scene;
 mod texture;
 mod ui;

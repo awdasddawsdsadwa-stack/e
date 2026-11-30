@@ -54,7 +54,8 @@ Example MCP handshake:
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_extrude_region","arguments":{"name":"Cube","translate":[0,0,1]}}}
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_get_polycount","arguments":{}}}
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"scene_export","arguments":{"path":"forge_scene.glb","format":"glb"}}}
-{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"asset_search","arguments":{"source":"polyhaven","query":"chair","limit":5}}}
+{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}
 ```
 
 ### Conventions
@@ -65,7 +66,7 @@ radians, XYZ Euler**, with face selection by meaning (`mesh_select` with `by:"fa
 single conversion point. Camera views use numpad names such as `numpad1` (front),
 `numpad3` (right) and `numpad7` (top).
 
-### Tool groups (38 tools)
+### Tool groups (41 tools)
 
 - **Scene (6)**: `scene_get_info`, `scene_undo`, `scene_clear`, `scene_get_polycount`, `scene_get_materials`, `scene_export`
 - **Object (5)**: `object_get_info`, `object_create`, `object_modify`, `object_delete`, `object_select`
@@ -75,6 +76,14 @@ single conversion point. Camera views use numpad names such as `numpad1` (front)
 - **View (1)**: `view_screenshot`
 - **Rig (4)**: `rig_create`, `rig_add_bone`, `rig_bind`, `rig_pose`
 - **Batch (1)**: `run_operations`
+- **Scripts (1)**: `execute_forge_code`
+- **Assets (2)**: `asset_search`, `asset_import`
+
+`asset_search` queries the public Poly Haven CC0 API (no key) or a local directory;
+`asset_import` brings local `.obj`/`.gltf`/`.glb` files or a Poly Haven model into the scene
+as editable BMesh geometry. `execute_forge_code` runs a small typed script — one tool call per
+line, `let name = tool({...})` bindings and `$name.field` references — as one atomic undo step.
+It is not Python; `run_operations` remains the simpler batch form.
 
 Older Blender-MCP names (`get_scene_info`, `create_object`, `set_material`, `get_polycount`,
 `get_viewport_screenshot`, …) are accepted as compatibility aliases over `tools/call` but are
