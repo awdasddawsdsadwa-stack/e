@@ -946,7 +946,6 @@ pub fn subdivide(mesh: &mut BMesh, number_cuts: u32) -> Result<OpResult, String>
     // Split every edge used by a selected face into number_cuts+1 segments.
     let mut edge_points: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut builder = MeshBuilder::new();
-    let mut map: Vec<Option<u32>> = (0..mesh.verts.len()).map(|i| Some(i as u32)).collect();
     for vert in &mesh.verts {
         builder.add_vert(vert.co);
     }
@@ -1050,10 +1049,10 @@ pub fn subdivide(mesh: &mut BMesh, number_cuts: u32) -> Result<OpResult, String>
                     } else {
                         let u = i as f32 / (n + 1) as f32;
                         let w = j as f32 / (n + 1) as f32;
-                        (v[0] * (1.0 - u) * (1.0 - w)
+                        v[0] * (1.0 - u) * (1.0 - w)
                             + v[1] * u * (1.0 - w)
                             + v[2] * u * w
-                            + v[3] * (1.0 - u) * w)
+                            + v[3] * (1.0 - u) * w
                     };
                     // Boundary points already exist; only add interior points.
                     let is_boundary = i == 0 || j == 0 || i == n + 1 || j == n + 1;

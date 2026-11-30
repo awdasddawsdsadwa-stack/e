@@ -1207,8 +1207,6 @@ fn mesh_select(
             }
         }
         let selected = selection_json(mesh);
-        drop(mesh);
-        drop(entry);
         scene.revision += 1;
         Ok(json!({
             "ok": true,
