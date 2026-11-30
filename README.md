@@ -22,8 +22,10 @@ This project deliberately targets **OpenGL 3.3 / OpenGL ES 3.0** compatibility:
 
 ## Building
 
-Release binaries are built by GitHub Actions on every push to `main` for Windows and Linux,
-and uploaded as downloadable artifacts (see the `Actions` tab).
+Every push to every branch (and every pull request) is built and tested by GitHub Actions:
+`cargo test --locked` followed by `cargo build --release --locked` on Windows and Linux.
+Release binaries are uploaded as downloadable artifacts (see the `Actions` tab). No compile
+is considered valid until that workflow passes.
 
 Locally:
 
@@ -47,24 +49,44 @@ Example MCP handshake:
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"example","version":"1.0"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_mesh_from_faces","arguments":{"name":"Quad","vertices":[[-1,0,-1],[1,0,-1],[1,0,1],[-1,0,1]],"faces":[[0,1,2,3]]}}}
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_scene_hierarchy","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"object_create","arguments":{"primitive":"cube","name":"Cube"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mesh_select","arguments":{"name":"Cube","mode":"face","by":"facing","direction":[0,0,1]}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mesh_extrude_region","arguments":{"name":"Cube","translate":[0,0,1]}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"scene_get_info","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}
 ```
 
-### Tool groups
+### Conventions
 
-- **Measure**: `get_scene_hierarchy`, `get_object_info`, `get_scene_info`, `get_viewport_info`, `get_mesh_topology`, `get_modeling_guide`
-- **Build**: `create_mesh_from_faces` (the only geometry creator), `duplicate_node`
-- **Blender-style topology**: `extrude_faces`, `inset_faces`, `weld_vertices`, `flip_normals`, `bevel_mesh`
-- **Modifiers**: `apply_modifier` (mirror, array, solidify, smooth, triangulate, subdivide, extrude, recalculate normals), `modify_mesh`, `set_dimensions`
-- **Materials**: `apply_material`, `set_material_preset`, `generate_procedural_texture`
-- **Scene**: `transform_object`, `rename_object`, `delete_object`, `select_object`, `set_object_visibility`, `clear_scene`, `create_light`, `set_light`
-- **Camera / rendering**: `set_camera`, `focus_selection`, `render_viewport_snapshot`
-- **History**: `undo`, `redo`
+At the MCP boundary Forge uses Blender's conventions: **Z up, right-handed, metres,
+radians, XYZ Euler**, with face selection by meaning (`mesh_select` with `by:"facing"`,
+`by:"linked"`, etc.). The renderer remains Y-up internally; `src/convention.rs` is the
+single conversion point. Camera views use numpad names such as `numpad1` (front),
+`numpad3` (right) and `numpad7` (top).
 
-Agents should call `get_modeling_guide` first. It documents the Y-up unit-primitive contract,
-world-space bounds readback, ground-contact checks, and the Blender-style topology workflow
-(`create_mesh_from_faces` → `get_mesh_topology` → `extrude_faces` / `inset_faces`).
+### Tool groups (35 tools)
+
+- **Scene (3)**: `scene_get_info`, `scene_undo`, `scene_clear`
+- **Object (5)**: `object_get_info`, `object_create`, `object_modify`, `object_delete`, `object_select`
+- **Mesh (16)**: `mesh_create_from_faces`, `mesh_get_topology`, `mesh_select`, `mesh_extrude_region`, `mesh_inset`, `mesh_bevel`, `mesh_loopcut`, `mesh_subdivide`, `mesh_remove_doubles`, `mesh_dissolve`, `mesh_delete`, `mesh_bridge_edge_loops`, `mesh_fill`, `mesh_normals`, `mesh_shade`, `mesh_get_modeling_guide`
+- **Modifier (3)**: `modifier_add`, `modifier_remove`, `modifier_apply`
+- **Material (2)**: `material_set`, `material_generate_texture`
+- **View (1)**: `view_screenshot`
+- **Rig (4)**: `rig_create`, `rig_add_bone`, `rig_bind`, `rig_pose`
+- **Batch (1)**: `run_operations`
+
+Wait — that list is 3+5+16+3+2+1+4+1 = 35? Mesh list count: create_from_faces(1), get_topology(2), select(3), extrude(4), inset(5), bevel(6), loopcut(7), subdivide(8), remove_doubles(9), dissolve(10), delete(11), bridge(12), fill(13), normals(14), shade(15), guide(16). So 16 mesh tools. Total 3+5+16+3+2+1+4+1 = 35. Correct. But header says Mesh (17) — fix to 16.
+
+Every tool exposes a title, annotations, a typed `inputSchema` with units/defaults/ranges/examples,
+an `outputSchema`, and a one-line summary in `structuredContent`. Mutating tools return
+`{ok, summary, mesh, selection, warnings, next_steps}` with real vertex/edge/face counts.
+`run_operations` applies a list of tools as one atomic undo step.
+
+Agents should call `mesh_get_modeling_guide` (or read the `forge://guide/modeling`
+resource) first. It documents the selection-first workflow:
+`object_create` → `mesh_select` → `mesh_extrude_region` / `mesh_inset` / `mesh_bevel` →
+`mesh_get_topology` → `modifier_add` → `view_screenshot`.
+Known differences from Blender are listed in `docs/DEVIATIONS.md`.
 Each line of stdout is one compact JSON-RPC response; logs go to stderr.
 
 ## Releases
@@ -85,7 +107,12 @@ drivers rather than switching to an unmaintained WGPU-based GUI crate.
 - **Phase 1** ✅: OpenGL 3.3 window, orbit/pan/zoom camera, grid floor, egui shell, undo/redo, stdio MCP server.
 - **Phase 2** ✅: Custom meshes, auto-UV box projection, image/procedural textures, shading modes,
   world bounds + ground readback, Blender-style tools, multi-angle screenshots. Released as `v0.2.0`.
-- **Phase 2.5** (current): Real topology editing (create from faces, extrude/inset faces, weld, bevel)
-  so agents model like Blender instead of stacking primitives.
-- **Phase 3**: Armatures, bones, auto-skinning, pose mode.
-- **Phase 4**: Keyframe timeline, glTF/GLB import/export (viewport snapshots already shipped).
+- **Phase A** ✅: BMesh-style polygon topology with quads/n-gons, edges, loops, per-face
+  smooth/material flags, per-edge sharp/seam, per-loop UV, validation, glTF conversion and
+  Blender-sized primitives.
+- **Phase B/C/D** ✅: Blender operators and modifiers, a 35-tool grouped MCP surface with
+  structured output, and Blender Z-up/metre/radian conventions at the tool boundary.
+- **Current**: Documentation of verified deviations (`docs/DEVIATIONS.md`) and CI-gated
+  maintenance. Known limitations are listed there rather than claimed as Blender parity.
+- **Future**: UV unwrapping, boolean modifiers, shape keys, heat-weight skinning, glTF MCP
+  tools and a one-directional undo/redo pair.

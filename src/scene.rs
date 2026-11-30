@@ -3,6 +3,8 @@
 //! This module is deliberately free of any rendering API so it can be reasoned
 //! about (and tested) independently of `three-d`.
 
+use crate::bmesh::BMesh;
+use crate::operators::{evaluate_modifiers, Modifier};
 use crate::rig::Armature;
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -397,12 +399,32 @@ impl Default for TimelineState {
 }
 
 #[derive(Clone, Debug)]
+pub struct MeshEntry {
+    /// Authoritative polygon topology. Operators edit this, never the render cache.
+    pub bmesh: BMesh,
+    /// Non-destructive modifier stack, evaluated for display and export.
+    pub modifiers: Vec<Modifier>,
+}
+
+impl Default for MeshEntry {
+    fn default() -> Self {
+        Self {
+            bmesh: BMesh::new(),
+            modifiers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Scene {
     pub nodes: Vec<SceneNode>,
     pub selected: Option<NodeId>,
     pub next_id: NodeId,
     pub timeline: TimelineState,
     pub background: [f32; 3],
+    /// Authoritative editable meshes keyed by node id. `NodeKind::Mesh::mesh`
+    /// is a triangle cache regenerated from this after every edit.
+    pub meshes: HashMap<NodeId, MeshEntry>,
     /// Mesh node id -> skinning data.
     pub skinning: HashMap<NodeId, SkinBinding>,
     /// Bumped on every mutation so the renderer knows when to rebuild GPU resources.
@@ -451,6 +473,7 @@ impl Scene {
             next_id: 3,
             timeline: TimelineState::default(),
             background: [0.09, 0.09, 0.11],
+            meshes: HashMap::new(),
             skinning: HashMap::new(),
             revision: 0,
         }
@@ -633,6 +656,56 @@ impl Scene {
         }
     }
 
+    /// Authoritative editable topology for a mesh node, if it has been created.
+    pub fn mesh_entry(&self, id: NodeId) -> Option<&MeshEntry> {
+        self.meshes.get(&id)
+    }
+
+    pub fn mesh_entry_mut(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
+        self.meshes.get_mut(&id)
+    }
+
+    /// Return the editable mesh, deriving it from the triangle cache the first
+    /// time a node created through a legacy path is edited.
+    pub fn ensure_mesh_entry(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
+        if !self.meshes.contains_key(&id) {
+            let mesh = self.mesh(id)?.clone();
+            let gltf = crate::bmesh::GltfMesh {
+                positions: mesh.positions,
+                normals: mesh.normals,
+                uvs: mesh.uvs,
+                indices: mesh.indices,
+            };
+            let bmesh = BMesh::from_gltf(&gltf).ok()?;
+            self.meshes.insert(
+                id,
+                MeshEntry {
+                    bmesh,
+                    modifiers: Vec::new(),
+                },
+            );
+        }
+        self.meshes.get_mut(&id)
+    }
+
+    /// Evaluate the modifier stack and regenerate the triangle render cache.
+    pub fn sync_mesh_render(&mut self, id: NodeId) -> Result<(), String> {
+        if self.ensure_mesh_entry(id).is_none() {
+            return Err("Mesh node not found. Call scene_get_info or object_get_info.".into());
+        }
+        let (bmesh, modifiers) = {
+            let entry = &self.meshes[&id];
+            (entry.bmesh.clone(), entry.modifiers.clone())
+        };
+        let evaluated = evaluate_modifiers(&bmesh, &modifiers)?;
+        let render = evaluated.to_render_mesh();
+        if let Some(mesh) = self.mesh_mut(id) {
+            *mesh = render;
+        }
+        self.revision += 1;
+        Ok(())
+    }
+
     /// Add a mesh built from raw vertex/index buffers.
     pub fn create_custom_mesh(
         &mut self,
@@ -667,6 +740,8 @@ impl Scene {
             if self.selected == Some(id) {
                 self.selected = None;
             }
+            self.meshes.remove(&id);
+            self.skinning.remove(&id);
             self.revision += 1;
             true
         } else {

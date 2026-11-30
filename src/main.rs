@@ -4,10 +4,13 @@
 //! thread runs the stdio MCP server and forwards tool calls here over channels.
 
 mod capabilities;
+mod api;
 mod bmesh;
+mod convention;
 mod ipc;
 mod mesh_ops;
 mod mcp;
+mod operators;
 mod primitives;
 mod render;
 mod rig;
@@ -111,57 +114,38 @@ fn main() {
                         },
                     })));
                 }
-                "render_viewport_snapshot" => {
+                "view_screenshot" | "render_viewport_snapshot" => {
                     let width = command
                         .params
                         .get("width")
                         .and_then(Value::as_u64)
                         .unwrap_or(512)
-                        .clamp(64, 1024) as u32;
+                        .clamp(64, 2048) as u32;
                     let height = command
                         .params
                         .get("height")
                         .and_then(Value::as_u64)
                         .unwrap_or(width as u64)
-                        .clamp(64, 1024) as u32;
+                        .clamp(64, 2048) as u32;
                     let view = command
                         .params
                         .get("view")
                         .and_then(Value::as_str)
                         .unwrap_or("current")
                         .to_string();
-                    match view.as_str() {
-                        // Yaw places the camera around the target: 0 => +X, PI/2 => +Z.
-                        "front" => {
-                            camera.yaw = std::f32::consts::FRAC_PI_2;
-                            camera.pitch = 0.0;
-                        }
-                        "back" => {
-                            camera.yaw = -std::f32::consts::FRAC_PI_2;
-                            camera.pitch = 0.0;
-                        }
-                        "right" => {
-                            camera.yaw = 0.0;
-                            camera.pitch = 0.0;
-                        }
-                        "left" => {
-                            camera.yaw = std::f32::consts::PI;
-                            camera.pitch = 0.0;
-                        }
-                        "top" => {
-                            camera.yaw = 0.0;
-                            camera.pitch = 1.45;
-                        }
-                        "three_quarter" => {
-                            camera.yaw = -0.9;
-                            camera.pitch = 0.35;
-                        }
-                        _ => {}
+                    // Numpad names are Blender-space; convention.rs maps them to
+                    // this renderer's orbit angles.
+                    if let Some((yaw, pitch)) = crate::convention::view_angles(&view) {
+                        camera.yaw = yaw;
+                        camera.pitch = pitch;
                     }
                     if let Some(target) = parse_array3(command.params.get("camera_target")) {
-                        camera.focus(glam::Vec3::from(target));
+                        camera.focus(glam::Vec3::from(crate::convention::bpy_to_render(target)));
+                    } else if let Some(target) = parse_array3(command.params.get("target")) {
+                        camera.focus(glam::Vec3::from(crate::convention::bpy_to_render(target)));
                     }
                     if let Some(eye) = parse_array3(command.params.get("camera_position")) {
+                        let eye = crate::convention::bpy_to_render(eye);
                         let offset = glam::Vec3::from(eye) - camera.target;
                         let distance = offset.length().max(0.1);
                         camera.distance = distance;
@@ -450,6 +434,17 @@ fn build_model(
 
 fn handle_command(command: AppCommand, scene: &mut Scene, history: &mut History, texture_limit: u32) {
     eprintln!("[forge] MCP command #{}: {}", command.id, command.method);
+    if crate::api::is_tool(&command.method) {
+        let result = crate::api::dispatch(
+            scene,
+            history,
+            texture_limit,
+            &command.method,
+            &command.params,
+        );
+        let _ = command.reply.send(result);
+        return;
+    }
     let result: Result<Value, String> = match command.method.as_str() {
         "get_scene_hierarchy" => Ok(scene.hierarchy_json()),
 

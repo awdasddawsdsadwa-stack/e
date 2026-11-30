@@ -1,4 +1,4 @@
-//! Model Context Protocol server over stdio (JSON-RPC 2.0).
+﻿//! Model Context Protocol server over stdio (JSON-RPC 2.0).
 //!
 //! Runs on its own tokio runtime in a dedicated thread. stdout is reserved
 //! exclusively for newline-delimited JSON-RPC messages.
@@ -127,6 +127,21 @@ async fn dispatch(raw: &str, tx: &CommandSender) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => call_tool(params, tx).await,
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            if uri == "forge://guide/modeling" {
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": crate::api::MODELING_GUIDE,
+                    }]
+                }))
+            } else {
+                Err((-32602, format!("Unknown resource \"{uri}\". Call resources/list.")))
+            }
+        }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
 
@@ -151,7 +166,8 @@ fn initialize_result(requested: Option<&str>) -> Value {
     json!({
         "protocolVersion": negotiated,
         "capabilities": {
-            "tools": { "listChanged": false }
+            "tools": { "listChanged": false },
+            "resources": { "listChanged": false }
         },
         "serverInfo": {
             "name": SERVER_NAME,
@@ -161,550 +177,562 @@ fn initialize_result(requested: Option<&str>) -> Value {
     })
 }
 
+fn number_p(desc: &str, unit: &str, default: f64, min: f64, max: f64, example: f64) -> Value {
+    json!({
+        "type": "number",
+        "description": format!("{desc} Unit: {unit}. Default: {default}. Range: [{min}, {max}]. Example: {example}."),
+        "default": default,
+        "minimum": min,
+        "maximum": max,
+        "examples": [example],
+    })
+}
+
+fn int_p(desc: &str, unit: &str, default: i64, min: i64, max: i64, example: i64) -> Value {
+    json!({
+        "type": "integer",
+        "description": format!("{desc} Unit: {unit}. Default: {default}. Range: [{min}, {max}]. Example: {example}."),
+        "default": default,
+        "minimum": min,
+        "maximum": max,
+        "examples": [example],
+    })
+}
+
+fn bool_p(desc: &str, default: bool, example: bool) -> Value {
+    json!({
+        "type": "boolean",
+        "description": format!("{desc} Default: {default}. Example: {example}."),
+        "default": default,
+        "examples": [example],
+    })
+}
+
+fn text_p(desc: &str, default: Option<&str>, example: &str) -> Value {
+    let mut value = json!({
+        "type": "string",
+        "description": format!("{desc} Example: \"{example}\"."),
+        "examples": [example],
+    });
+    if let Some(default) = default {
+        value["default"] = json!(default);
+        value["description"] = json!(format!(
+            "{desc} Default: \"{default}\". Example: \"{example}\"."
+        ));
+    }
+    value
+}
+
+fn enum_p(desc: &str, values: &[&str], default: &str, example: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": values,
+        "description": format!("{desc} Enum: {}. Default: \"{default}\". Example: \"{example}\".", values.join(" | ")),
+        "default": default,
+        "examples": [example],
+    })
+}
+
+fn vec3_p(desc: &str, unit: &str, default: [f64; 3], min: f64, max: f64, example: [f64; 3]) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3,
+        "description": format!("{desc} Blender-space [x, y, z], Z-up. Unit: {unit}. Default: {:?}. Range per component: [{min}, {max}]. Example: {:?}.", default, example),
+        "default": default,
+        "examples": [example],
+    })
+}
+
+fn vec4_p(desc: &str, unit: &str, default: [f64; 4], min: f64, max: f64, example: [f64; 4]) -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 4,
+        "maxItems": 4,
+        "description": format!("{desc} Unit: {unit}. Default: {:?}. Range per component: [{min}, {max}]. Example: {:?}.", default, example),
+        "default": default,
+        "examples": [example],
+    })
+}
+
+fn id_p() -> Value {
+    int_p("Object id from scene_get_info; alternative to \"name\".", "id", 0, 0, 1_000_000, 1)
+}
+
+fn names_p() -> Value {
+    text_p("Object name from scene_get_info; alternative to \"id\".", None, "Cube")
+}
+
+fn output_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["ok", "summary"],
+        "properties": {
+            "ok": { "type": "boolean", "description": "True when the call succeeded." },
+            "summary": { "type": "string", "description": "One-line human-readable summary of what happened." },
+            "mesh": {
+                "description": "Mesh statistics, validation, modifiers and selection, or null.",
+                "type": ["object", "null"],
+                "properties": {
+                    "stats": { "type": "object", "description": "verts, edges, faces, triangles and Euler characteristic." },
+                    "validation": { "type": "object", "description": "Manifoldness, degenerate faces, boundary edges and issues." },
+                    "selection": { "type": "object", "description": "Selected vertex, edge and face indices." },
+                    "modifiers": { "type": "array", "items": { "type": "object" } },
+                },
+            },
+            "selection": {
+                "type": ["object", "null"],
+                "description": "mode plus selected vertices, edges and faces, with counts.",
+            },
+            "warnings": { "type": "array", "items": { "type": "string" } },
+            "next_steps": { "type": "array", "items": { "type": "string" } },
+        },
+    })
+}
+
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    params: Vec<(&str, Value)>,
+    required: &[&str],
+    example: Value,
+) -> Value {
+    let mut properties = serde_json::Map::new();
+    for (key, value) in params {
+        properties.insert(key.to_string(), value);
+    }
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": idempotent,
+            "openWorldHint": false,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+        "outputSchema": output_schema(),
+        "example": example,
+    })
+}
+
+macro_rules! params {
+    ($(($key:expr, $value:expr)),* $(,)?) => { vec![$(($key, $value)),*] };
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
-        json!({
-            "name": "get_scene_hierarchy",
-            "description": "Return the full scene graph with every node's transform, material, geometry summary, visibility, parent, and WORLD-SPACE axis-aligned bounds (min/max/size for each mesh, plus an overall scene bounds). The timeline state is at both 'timeline' and 'scene.timeline'. Use the bounds to verify real 3D size and depth before declaring a model complete.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "transform_object",
-            "description": "Move, rotate or scale a node (by id or case-insensitive name). Y is up; X/Z are ground. `position` sets the object's origin. `scale` multiplies the mesh's local vertex coordinates; use set_dimensions if you want to specify world size directly. `euler` is radians. Only supplied fields change; call get_object_info afterwards to confirm world-space bounds.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer", "description": "Node id, as returned by get_scene_hierarchy." },
-                    "name": { "type": "string", "description": "Node name (alternative to id)." },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation": {
-                        "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4,
-                        "description": "Quaternion [x, y, z, w]."
-                    },
-                    "euler": {
-                        "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3,
-                        "description": "Euler angles in radians [x, y, z] (alternative to rotation)."
-                    },
-                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "modify_mesh",
-            "description": "Apply a modeling operation to a mesh: extrude along an axis, subdivide triangles, merge another mesh, recalculate smooth normals, or delete triangles.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "operation": {
-                        "type": "string",
-                        "enum": ["extrude", "subdivide", "merge", "recalculate_normals", "delete_faces"]
-                    },
-                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "distance": { "type": "number" },
-                    "levels": { "type": "integer", "description": "Subdivision levels (1-3)." },
-                    "source_id": { "type": "integer", "description": "Mesh to merge into the target." },
-                    "faces": { "type": "array", "items": { "type": "integer" }, "description": "Triangle indices to delete." }
-                },
-                "required": ["operation"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "apply_material",
-            "description": "Set PBR properties on a mesh and optionally load a PNG/JPG texture from disk. Textures are downscaled to the GPU-safe limit before upload. Target by id or name; selection is unchanged.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "base_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-                    "roughness": { "type": "number" },
-                    "metallic": { "type": "number" },
-                    "texture_path": { "type": "string", "description": "Path to a .png/.jpg image." },
-                    "slot": {
-                        "type": "string",
-                        "enum": ["albedo", "roughness", "normal"],
-                        "description": "Which texture slot to write (default albedo)."
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "generate_procedural_texture",
-            "description": "Generate a deterministic RGBA8 texture (checkerboard, value noise, wood, brick, gradient or metallic scratches) and assign it to a mesh texture slot. Target by id or name; selection is unchanged. The response echoes all generation arguments.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "pattern": {
-                        "type": "string",
-                        "enum": ["checkerboard", "value_noise", "wood", "brick", "gradient", "scratches"]
-                    },
-                    "size": { "type": "integer", "description": "Square size in pixels; clamped to the GPU-safe limit." },
-                    "color_a": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
-                    "color_b": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 },
-                    "scale": { "type": "number" },
-                    "seed": { "type": "integer" },
-                    "slot": { "type": "string", "enum": ["albedo", "roughness", "normal"] }
-                },
-                "required": ["pattern"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "render_viewport_snapshot",
-            "description": "Render the scene to a PNG image block. You may set the camera explicitly with camera_position (eye) and camera_target (look-at), or use a view preset, or leave both unset to use the current editor camera. Y-up; useful for multi-angle self-checks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "width": { "type": "integer", "description": "Pixel width, clamped to 64..1024 (default 512)." },
-                    "height": { "type": "integer", "description": "Pixel height, clamped to 64..1024 (default = width)." },
-                    "view": {
-                        "type": "string",
-                        "enum": ["current", "front", "back", "left", "right", "top", "three_quarter"],
-                        "description": "Optional camera preset (default current). front = +Z, right = +X, back = -Z, left = -X, top = +Y."
-                    },
-                    "camera_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit eye position [x,y,z] in world space (overrides view)." },
-                    "camera_target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Explicit look-at point [x,y,z] (defaults to the orbit target)." },
-                    "yaw": { "type": "number", "description": "Orbit yaw in radians (alternative to camera_position)." },
-                    "pitch": { "type": "number", "description": "Orbit pitch in radians (alternative to camera_position)." },
-                    "distance": { "type": "number", "description": "Orbit distance (alternative to camera_position)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "clear_scene",
-            "description": "Remove every mesh from the scene (camera and lights are kept). Useful before building a fresh model. This is undoable.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "duplicate_node",
-            "description": "Copy a mesh node, including its geometry and material, with an optional position offset.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string", "description": "Node to duplicate." },
-                    "new_name": { "type": "string" },
-                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "set_camera",
-            "description": "Frame the scene for a screenshot: set the orbit target, distance and angles (radians).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "distance": { "type": "number" },
-                    "yaw": { "type": "number" },
-                    "pitch": { "type": "number" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_scene_info",
-            "description": "Compact TEXT readback for measuring a scene: for each object reports world location, bounding-box size, ground contact (on ground / floating / below ground), rotation in DEGREES and scale. Use this to judge size and placement instead of guessing from a screenshot. Optional fields filter what is returned.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "fields": {
-                        "type": "array",
-                        "items": { "type": "string", "enum": ["location", "size", "ground", "rotation", "scale", "material"] },
-                        "description": "Which facts to include (default: all)."
-                    },
-                    "limit": { "type": "integer", "description": "Max objects to return (default 50)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_modeling_guide",
-            "description": "On-demand guide for this editor: coordinate system, exact unit-primitive dimensions, how to compute scale from a desired size, ground-contact rules, and the self-check procedure for building solid 3D models.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "set_dimensions",
-            "description": "Set an object's world-space bounding-box size directly, e.g. size [4,0.6,1] for a 4x0.6x1 box. Avoids guessing scale multipliers. Computes scale from the mesh's local bounds; Y-up with X/Z ground. Returns the resulting bounds.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "size": {
-                        "type": "array",
-                        "items": { "type": "number" },
-                        "minItems": 3, "maxItems": 3,
-                        "description": "Desired world-space extents [X, Y, Z]."
-                    }
-                },
-                "required": ["size"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_object_info",
-            "description": "Get full details for one node by id or name: transform, visibility, material, geometry statistics, light properties, and WORLD-Space bounds (min/max/size). Use bounds.size to check that a mesh has real depth on all axes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "delete_object",
-            "description": "Delete a node from the scene. Undoable.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "rename_object",
-            "description": "Rename a node.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "new_name": { "type": "string" }
-                },
-                "required": ["new_name"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "set_object_visibility",
-            "description": "Show or hide a node.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "visible": { "type": "boolean" }
-                },
-                "required": ["visible"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "select_object",
-            "description": "Select a node so later tools can omit id/name and so it is highlighted in the viewport.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "apply_modifier",
-            "description": "Blender-style mesh modifiers: mirror across an axis, array copies, solidify (gives a flat mesh real thickness — use it on planes), smooth, triangulate, subdivide, extrude or recalculate normals. Check bounds after applying.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "operation": {
-                        "type": "string",
-                        "enum": ["mirror", "array", "solidify", "smooth", "triangulate", "subdivide", "extrude", "recalculate_normals"]
-                    },
-                    "axis": { "type": "integer", "description": "mirror axis: 0=X, 1=Y, 2=Z" },
-                    "count": { "type": "integer", "description": "array copy count" },
-                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "thickness": { "type": "number" },
-                    "factor": { "type": "number" },
-                    "iterations": { "type": "integer" },
-                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "distance": { "type": "number" },
-                    "levels": { "type": "integer" }
-                },
-                "required": ["operation"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "set_material_preset",
-            "description": "Apply a named PBR material preset (plastic, matte, metal, chrome, glass, rubber, gold, ceramic, emissive).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "preset": {
-                        "type": "string",
-                        "enum": ["plastic", "matte", "metal", "chrome", "glass", "rubber", "gold", "ceramic", "emissive"]
-                    },
-                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
-                },
-                "required": ["preset"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "create_light",
-            "description": "Add a directional, point or ambient light to the scene.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "light_type": { "type": "string", "enum": ["directional", "point", "ambient"] },
-                    "name": { "type": "string" },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "intensity": { "type": "number" }
-                },
-                "required": ["light_type"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "set_light",
-            "description": "Change a light's colour, intensity or position.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "intensity": { "type": "number" },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_viewport_info",
-            "description": "Return editor state: camera orbit values, shading mode, grid toggle, detected GPU profile and scene counts.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "focus_selection",
-            "description": "Move the orbit camera target to the selected object so the next screenshot frames it.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "create_mesh_from_faces",
-            "description": "BLENDER-STYLE TOPOLOGY: build a mesh from explicit vertices and polygon faces (like bmesh.from_pydata). Prefer this over stacking primitives for complex shapes. Faces are arrays of vertex indices with 3 or more entries; they are triangulated automatically, with smooth normals and box UVs generated. Y-up, coordinates are local to the object.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "vertices": {
-                        "type": "array",
-                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                        "description": "Local vertex positions [[x,y,z], ...]."
-                    },
-                    "faces": {
-                        "type": "array",
-                        "items": { "type": "array", "items": { "type": "integer" } },
-                        "description": "Polygon faces as vertex index lists, e.g. [[0,1,2,3]]."
-                    },
-                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-                    "roughness": { "type": "number" },
-                    "metallic": { "type": "number" }
-                },
-                "required": ["vertices", "faces"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_mesh_topology",
-            "description": "Inspect a mesh's topology: vertex count, triangle count, edge count, and a list of triangles with their face indices and corner positions. Use face indices with extrude_faces/inset_faces.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "limit": { "type": "integer", "description": "Max triangles to list (default 100)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "extrude_faces",
-            "description": "BLENDER-STYLE EDIT MODE: extrude selected triangles along their averaged normal, creating real side walls. Get face indices from get_mesh_topology.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "faces": { "type": "array", "items": { "type": "integer" } },
-                    "distance": { "type": "number" }
-                },
-                "required": ["faces", "distance"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "inset_faces",
-            "description": "BLENDER-STYLE EDIT MODE: inset selected triangles toward their centroids and rebuild the border faces. Get face indices from get_mesh_topology.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "faces": { "type": "array", "items": { "type": "integer" } },
-                    "amount": { "type": "number" }
-                },
-                "required": ["faces", "amount"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "weld_vertices",
-            "description": "Merge vertices closer than epsilon (merge-by-distance) and recompute normals. Useful after building faces from separate pieces.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "epsilon": { "type": "number" }
-                },
-                "required": ["epsilon"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "flip_normals",
-            "description": "Reverse every triangle's winding and negate its normals — use when a mesh renders inside-out.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "bevel_mesh",
-            "description": "Approximate edge chamfer: pull each vertex toward its neighbours by amount and recompute normals. Gives a softer, low-poly bevel look.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "amount": { "type": "number" }
-                },
-                "required": ["amount"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "create_armature",
-            "description": "Create an armature (skeleton) object. Add bones with add_bone, then bind a mesh with auto_bind_skin.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "name": { "type": "string" } },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "add_bone",
-            "description": "Add a bone to an armature using bind-time world-space head and tail positions. Parent index (optional) makes a bone chain. Bone local +Y runs from head to tail.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "armature": { "type": "string", "description": "Armature node name (or use armature_id)." },
-                    "armature_id": { "type": "integer" },
-                    "name": { "type": "string" },
-                    "parent": { "type": "integer", "description": "Parent bone index." },
-                    "head": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "tail": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                },
-                "required": ["name", "head", "tail"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "auto_bind_skin",
-            "description": "Bind a mesh to an armature with automatic distance-envelope weights (up to 4 bones per vertex, normalized). Both mesh and armature should be at the origin with identity transforms when binding.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mesh": { "type": "string", "description": "Mesh node name (or use mesh_id)." },
-                    "mesh_id": { "type": "integer" },
-                    "armature": { "type": "string" },
-                    "armature_id": { "type": "integer" },
-                    "max_weights": { "type": "integer", "description": "Max bones per vertex, capped at 4 (default 4)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "set_bone_pose",
-            "description": "Pose a bone by index with euler angles (radians), quaternion, and optional local translation. The mesh deforms immediately.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "armature": { "type": "string" },
-                    "armature_id": { "type": "integer" },
-                    "bone": { "type": "integer", "description": "Bone index." },
-                    "euler": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
-                },
-                "required": ["bone"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "get_armature_info",
-            "description": "Inspect an armature: bone names, parents, bind-time head/tail, current pose rotations, and which meshes are bound to it.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "armature": { "type": "string" },
-                    "armature_id": { "type": "integer" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "reset_pose",
-            "description": "Reset every bone in an armature to its rest pose.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "armature": { "type": "string" },
-                    "armature_id": { "type": "integer" }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "undo",
-            "description": "Revert the most recent scene mutation.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
-        json!({
-            "name": "redo",
-            "description": "Re-apply the most recently undone scene mutation.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        }),
+        tool(
+            "scene_get_info", "Inspect the scene",
+            "Inspect the Blender scene: objects, ids, selection, units and timeline, with coordinates in Blender Z-up metres. Blender equivalent: bpy.context.scene (read-only). Use it first to discover object names and ids. Returns an object list, convention block, selected id and timeline.",
+            true, false, true, params![], &[], json!({}),
+        ),
+        tool(
+            "scene_undo", "Undo the last edit",
+            "Undo the last modeling operation, including a whole run_operations batch. Blender equivalent: bpy.ops.ed.undo. Use after a mistake or to compare before and after. Returns the restored mesh and selection.",
+            false, false, false, params![], &[], json!({}),
+        ),
+        tool(
+            "scene_clear", "Clear modeled objects",
+            "Delete every mesh, empty and armature while keeping the camera and lights. Blender equivalent: selecting all objects then bpy.ops.object.delete. Use to start a clean modeling session. Returns the number of removed objects.",
+            false, true, true, params![], &[], json!({}),
+        ),
+        tool(
+            "object_get_info", "Inspect an object",
+            "Inspect one object by id or name: transform, dimensions, material and topology. Blender equivalent: bpy.data.objects[name]. Use before editing to confirm object type and Blender-space dimensions. Returns the object, mesh and selection summaries.",
+            true, false, true,
+            params![("id", id_p()), ("name", names_p())], &[], json!({"name": "Cube"}),
+        ),
+        tool(
+            "object_create", "Create a primitive",
+            "Create a Blender-sized primitive (cube size 2, plane, circle, UV sphere 32/16, ico sphere, cylinder 32 with n-gon caps, cone, torus) or a mesh from faces. Blender equivalent: bpy.ops.mesh.primitive_*_add. Use as the starting point for any modeling task. Returns the new object id, object and mesh topology.",
+            false, false, false,
+            params![
+                ("primitive", enum_p("Primitive to create.", &["cube", "plane", "circle", "sphere", "ico_sphere", "cylinder", "cone", "torus"], "cube", "cube")),
+                ("type", text_p("Alias of primitive, accepted for Blender MCP compatibility.", None, "cube")),
+                ("name", text_p("Name for the new object; Blender-style .001 suffixes are added automatically.", None, "Cube")),
+                ("size", number_p("Overall size of a cube or plane.", "metres", 2.0, 0.001, 1000.0, 2.0)),
+                ("radius", number_p("Radius of a sphere, cylinder or cone.", "metres", 1.0, 0.001, 1000.0, 1.0)),
+                ("radius2", number_p("Top radius of a cone.", "metres", 0.0, 0.0, 1000.0, 0.0)),
+                ("depth", number_p("Depth of a cylinder or cone.", "metres", 2.0, 0.001, 1000.0, 2.0)),
+                ("vertices", int_p("Radial vertex count for a cylinder, cone or circle.", "vertices", 32, 3, 256, 32)),
+                ("rings", int_p("Ring count for a UV sphere.", "rings", 16, 3, 128, 16)),
+                ("ring_count", int_p("Alias of rings.", "rings", 16, 3, 128, 16)),
+                ("subdivisions", int_p("Ico sphere subdivisions.", "levels", 2, 1, 6, 2)),
+                ("major_segments", int_p("Torus major segments.", "segments", 32, 3, 256, 32)),
+                ("minor_segments", int_p("Torus minor segments.", "segments", 8, 3, 128, 8)),
+                ("major_radius", number_p("Torus major radius.", "metres", 1.0, 0.001, 1000.0, 1.0)),
+                ("minor_radius", number_p("Torus minor radius.", "metres", 0.25, 0.001, 1000.0, 0.25)),
+                ("location", vec3_p("Blender-space object origin.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [1.0, 2.0, 0.0])),
+                ("rotation_euler", vec3_p("XYZ Euler rotation.", "radians", [0.0, 0.0, 0.0], -6.283185, 6.283185, [0.0, 0.0, 0.785])),
+                ("scale", vec3_p("Axis scale multiplier.", "factor", [1.0, 1.0, 1.0], 0.001, 1000.0, [1.0, 1.0, 1.0])),
+                ("base_color", vec4_p("Linear RGBA base colour.", "linear RGBA", [0.72, 0.74, 0.78, 1.0], 0.0, 1.0, [0.8, 0.2, 0.2, 1.0])),
+                ("roughness", number_p("PBR roughness.", "0..1", 0.75, 0.0, 1.0, 0.5)),
+                ("metallic", number_p("PBR metallic.", "0..1", 0.0, 0.0, 1.0, 0.0)),
+            ],
+            &[], json!({"primitive": "cube", "name": "Cube"}),
+        ),
+        tool(
+            "object_modify", "Modify an object transform",
+            "Move, rotate, scale, rename or hide an object, or set its dimensions in Blender units. Blender equivalent: object transform properties and bpy.ops.object.transform_apply. Use to place a modeled object in the scene. Returns the updated object and mesh.",
+            false, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("location", vec3_p("Object origin position.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [1.0, 2.0, 0.0])),
+                ("rotation_euler", vec3_p("XYZ Euler rotation.", "radians", [0.0, 0.0, 0.0], -6.283185, 6.283185, [0.0, 0.0, 0.785])),
+                ("rotation_quaternion", vec4_p("Quaternion alternative to rotation_euler.", "unit quaternion", [0.0, 0.0, 0.0, 1.0], -1.0, 1.0, [0.0, 0.0, 0.0, 1.0])),
+                ("scale", vec3_p("Axis scale multiplier.", "factor", [1.0, 1.0, 1.0], 0.001, 1000.0, [2.0, 2.0, 2.0])),
+                ("dimensions", vec3_p("World-space bounding-box size; converted to scale.", "metres", [2.0, 2.0, 2.0], 0.0, 10000.0, [4.0, 4.0, 4.0])),
+                ("visible", bool_p("Object visibility.", true, true)),
+                ("new_name", text_p("Replacement object name.", None, "Cube_Renamed")),
+            ], &[], json!({"name": "Cube", "location": [1.0, 2.0, 0.0]}),
+        ),
+        tool(
+            "object_delete", "Delete an object",
+            "Delete one object by id or name, or all objects when all=true. Blender equivalent: bpy.ops.object.delete. Use to remove finished or unwanted objects. Returns the deleted name or count.",
+            false, true, false,
+            params![("id", id_p()), ("name", names_p()), ("all", bool_p("Delete every object instead of one.", false, false))],
+            &[], json!({"name": "Cube"}),
+        ),
+        tool(
+            "object_select", "Set the active object",
+            "Select an object by id or name, or clear selection with none=true. Blender equivalent: setting bpy.context.view_layer.objects.active. Use before a mesh operator when several objects exist. Returns the selected id and mesh.",
+            false, false, true,
+            params![("id", id_p()), ("name", names_p()), ("none", bool_p("Clear the active object.", false, false))],
+            &[], json!({"name": "Cube"}),
+        ),
+        tool(
+            "mesh_create_from_faces", "Create a mesh from faces",
+            "Build a mesh directly from Blender-space vertices and polygonal face loops, including quads and n-gons. Blender equivalent: Mesh.from_pydata (from_pydata). Use when importing hand-authored polygon geometry. Returns the new object, topology and selection.",
+            false, false, false,
+            params![
+                ("vertices", json!({"type": "array", "description": "Array of Blender-space [x, y, z] positions. Unit: metres. Range per component: [-10000, 10000]. Example: [[0,0,0],[1,0,0],[1,1,0],[0,1,0]].", "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, "examples": [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]]})),
+                ("faces", json!({"type": "array", "description": "Array of vertex-index loops; three or more indices per face. Unit: indices. Default: required. Range: [0, vertices-1]. Example: [[0,1,2,3]].", "items": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 3}, "examples": [[[0, 1, 2, 3]]]})),
+                ("name", text_p("Name for the new mesh object.", None, "Quad")),
+                ("base_color", vec4_p("Linear RGBA base colour.", "linear RGBA", [0.72, 0.74, 0.78, 1.0], 0.0, 1.0, [0.8, 0.2, 0.2, 1.0])),
+            ],
+            &["vertices", "faces"],
+            json!({"vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], "faces": [[0, 1, 2, 3]], "name": "Quad"}),
+        ),
+        tool(
+            "mesh_get_topology", "Read real topology",
+            "List real vertices, edges, face loops, UVs, corner normals, selection flags and validation, with offset and limit paging. Blender equivalent: Mesh.vertices / edges / polygons. Use before selecting by index or verifying an operator. Returns statistics, validation and paged element arrays.",
+            true, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("offset", int_p("First element index to return.", "indices", 0, 0, 1_000_000, 0)),
+                ("limit", int_p("Maximum elements per array.", "elements", 200, 1, 5000, 10)),
+                ("include_uvs", bool_p("Include per-loop UV coordinates.", true, true)),
+            ], &[], json!({"name": "Cube", "offset": 0, "limit": 10, "include_uvs": true}),
+        ),
+        tool(
+            "mesh_select", "Select mesh elements by meaning",
+            "Select vertices, edges or faces by all, none, index, linked, loop, material, facing, boundary, sharp, non_manifold or box. Blender equivalent: bpy.ops.mesh.select_all / select_linked / select_similar / select_non_manifold. Use this instead of computing triangle indices by hand. Returns the selection mode and selected index lists.",
+            false, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("mode", enum_p("Element domain to select.", &["vertex", "edge", "face"], "face", "face")),
+                ("by", enum_p("Selection method.", &["all", "none", "index", "linked", "loop", "material", "facing", "normal_direction", "boundary", "sharp", "non_manifold", "box"], "all", "facing")),
+                ("select", bool_p("True selects, false deselects the matched elements.", true, true)),
+                ("indices", json!({"type": "array", "description": "Element indices for by=index. Unit: indices. Default: empty. Range: [0, element count-1]. Example: [0,3].", "items": {"type": "integer", "minimum": 0}, "examples": [[0, 3]]})),
+                ("seed", int_p("Seed element for by=linked or by=loop.", "indices", 0, 0, 1_000_000, 0)),
+                ("material", int_p("Material index for by=material.", "indices", 0, 0, 65535, 0)),
+                ("direction", vec3_p("Facing direction for by=facing, in Blender space.", "direction", [0.0, 0.0, 1.0], -1.0, 1.0, [0.0, 0.0, 1.0])),
+                ("min_dot", number_p("Minimum normal dot product for by=facing.", "dot product", 0.5, -1.0, 1.0, 0.5)),
+                ("min", vec3_p("Box minimum for by=box.", "metres", [-1.0, -1.0, -1.0], -10000.0, 10000.0, [-1.0, -1.0, -1.0])),
+                ("max", vec3_p("Box maximum for by=box.", "metres", [1.0, 1.0, 1.0], -10000.0, 10000.0, [1.0, 1.0, 1.0])),
+            ], &[], json!({"name": "Cube", "mode": "face", "by": "facing", "direction": [0.0, 0.0, 1.0]}),
+        ),
+        tool(
+            "mesh_extrude_region", "Extrude a selected region",
+            "Extrude the selected vertices, edges or faces along their normal or a Blender-space vector. Blender equivalent: bpy.ops.mesh.extrude_region_move. Use to grow a region into new geometry. Returns the new topology and selection.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("translate", vec3_p("Extrusion vector in Blender space.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 1.0])),
+                ("move_along_normal", number_p("Extra distance along the region normal.", "metres", 0.0, -10000.0, 10000.0, 0.0)),
+            ], &[], json!({"name": "Cube", "translate": [0.0, 0.0, 1.0]}),
+        ),
+        tool(
+            "mesh_inset", "Inset selected faces",
+            "Inset selected faces with a thickness and optional depth. Blender equivalent: bpy.ops.mesh.inset. Use to create a border loop around a face before beveling or detailing. Returns the new topology and selection.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("thickness", number_p("Inset thickness measured inward from the face border.", "metres", 0.05, 0.0, 1000.0, 0.2)),
+                ("depth", number_p("Extrude the inset face along its normal.", "metres", 0.0, -1000.0, 1000.0, 0.0)),
+                ("use_even_offset", bool_p("Compensate thickness for non-perpendicular edges.", true, false)),
+            ], &[], json!({"name": "Cube", "thickness": 0.2}),
+        ),
+        tool(
+            "mesh_bevel", "Bevel selected edges or vertices",
+            "Bevel selected edges or vertices with an offset, segment count and affect mode. Blender equivalent: bpy.ops.mesh.bevel. Use to chamfer hard-surface corners. Returns the new topology and any limitation warnings.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("offset", number_p("Distance cut back from each edge.", "metres", 0.1, 0.0, 1000.0, 0.1)),
+                ("segments", int_p("Number of bevel segments.", "segments", 1, 1, 64, 1)),
+                ("affect", enum_p("What to bevel.", &["EDGES", "VERTICES"], "EDGES", "EDGES")),
+                ("profile", number_p("Bevel profile shape; 0.5 is circular.", "0..1", 0.5, 0.0, 1.0, 0.5)),
+                ("angle_limit_deg", number_p("Only bevel edges above this angle in Blender.", "degrees", 30.0, 0.0, 180.0, 30.0)),
+            ], &[], json!({"name": "Cube", "offset": 0.1, "segments": 1, "affect": "EDGES"}),
+        ),
+        tool(
+            "mesh_loopcut", "Add an edge loop",
+            "Add one or more cuts across the quad ring containing an edge. Blender equivalent: bpy.ops.mesh.loopcut_slide. Use to add edge loops for deformation or detail. Returns the new topology and created cross edges.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("edge_index", int_p("Edge that starts the quad ring; omit to use edge 0.", "indices", 0, 0, 1_000_000, 0)),
+                ("number_cuts", int_p("Number of parallel cuts.", "cuts", 1, 1, 16, 1)),
+            ], &[], json!({"name": "Cube", "edge_index": 0, "number_cuts": 1}),
+        ),
+        tool(
+            "mesh_subdivide", "Subdivide selected faces",
+            "Subdivide selected faces and edges with the given number of cuts. Blender equivalent: bpy.ops.mesh.subdivide. Use to add geometry before further modeling. Returns the new topology and selection.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("number_cuts", int_p("Cuts per edge.", "cuts", 1, 1, 16, 1)),
+            ], &[], json!({"name": "Cube", "number_cuts": 1}),
+        ),
+        tool(
+            "mesh_remove_doubles", "Weld coincident vertices",
+            "Merge vertices closer than a threshold into one. Blender equivalent: bpy.ops.mesh.remove_doubles. Use to clean imported or accidentally duplicated geometry. Returns the new topology and validation.",
+            false, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("threshold", number_p("Maximum distance between merged vertices.", "metres", 0.0001, 0.0, 1000.0, 0.0001)),
+            ], &[], json!({"name": "Cube", "threshold": 0.0001}),
+        ),
+        tool(
+            "mesh_dissolve", "Dissolve topology",
+            "Dissolve selected faces, edges or vertices without moving the surrounding surface. Blender equivalent: bpy.ops.mesh.dissolve_faces / dissolve_edges / dissolve_verts. Use to remove unnecessary topology. Returns the resulting topology and selection.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("mode", enum_p("Element domain to dissolve.", &["faces", "edges", "verts"], "faces", "faces")),
+            ], &[], json!({"name": "Cube", "mode": "faces"}),
+        ),
+        tool(
+            "mesh_delete", "Delete mesh elements",
+            "Delete selected vertices, edges or faces. Blender equivalent: bpy.ops.mesh.delete. Use to open holes or remove geometry. Returns the resulting topology and validation warnings.",
+            false, true, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("mode", enum_p("Element domain to delete.", &["verts", "edges", "faces", "only_faces"], "faces", "faces")),
+            ], &[], json!({"name": "Cube", "mode": "faces"}),
+        ),
+        tool(
+            "mesh_bridge_edge_loops", "Bridge two edge loops",
+            "Connect exactly two selected closed edge loops with a strip of quads. Blender equivalent: bpy.ops.mesh.bridge_edge_loops. Use to join two open boundaries of equal length. Returns the bridged topology.",
+            false, false, false,
+            params![("id", id_p()), ("name", names_p())], &[], json!({"name": "Cube"}),
+        ),
+        tool(
+            "mesh_fill", "Fill selected boundary loops",
+            "Create faces across each selected closed boundary edge loop. Blender equivalent: bpy.ops.mesh.fill. Use to cap holes in an open mesh. Returns the filled topology.",
+            false, false, false,
+            params![("id", id_p()), ("name", names_p())], &[], json!({"name": "Cube"}),
+        ),
+        tool(
+            "mesh_normals", "Fix face normals",
+            "Flip selected face normals or recalculate normals consistently across the mesh. Blender equivalent: bpy.ops.mesh.flip_normals and bpy.ops.mesh.normals_make_consistent. Use when surfaces shade inside-out. Returns the topology and number of faces flipped.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("action", enum_p("Normal operation to perform.", &["flip", "make_consistent", "recalculate"], "make_consistent", "make_consistent")),
+            ], &[], json!({"name": "Cube", "action": "make_consistent"}),
+        ),
+        tool(
+            "mesh_shade", "Shade and mark edges",
+            "Set flat or smooth shading with an auto-smooth angle and optionally mark selected edges sharp or seams. Blender equivalent: bpy.ops.mesh.shade_smooth / shade_flat and mark_sharp / mark_seam. Use to control hard-surface shading and UV seams. Returns the topology and applied flags.",
+            false, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("smooth", bool_p("Use smooth shading with angle-based auto-smooth.", false, true)),
+                ("auto_smooth_angle_deg", number_p("Angle above which shared edges stay sharp.", "degrees", 30.0, 0.0, 180.0, 30.0)),
+                ("sharp", bool_p("Mark or clear sharp on selected edges.", false, true)),
+                ("seam", bool_p("Mark or clear UV seams on selected edges.", false, true)),
+            ], &[], json!({"name": "Cube", "smooth": true, "auto_smooth_angle_deg": 30.0}),
+        ),
+        tool(
+            "mesh_get_modeling_guide", "Read the modeling guide",
+            "Return the short modeling guide describing the selection-first modeling loop and every operator's Blender equivalent. No Blender equivalent: this is Forge documentation. Use when unsure how to structure a modeling task. Returns a markdown guide and the current mesh summary.",
+            true, false, true,
+            params![("id", id_p())], &[], json!({}),
+        ),
+        tool(
+            "modifier_add", "Add a modifier",
+            "Add a non-destructive Mirror, Array, Solidify, Bevel or Subdivision Surface modifier. Blender equivalent: bpy.types.Object.modifiers.new. Use for parametric edits you may still want to change. Returns the evaluated mesh and modifier stack.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("type", enum_p("Modifier type to add.", &["mirror", "array", "solidify", "bevel", "subdivision_surface", "subsurf"], "mirror", "mirror")),
+                ("modifier", text_p("Alias of type, accepted for Blender MCP compatibility.", None, "mirror")),
+                ("modifier_name", text_p("Optional label for the modifier.", None, "Mirror")),
+                ("enabled", bool_p("Whether the modifier is active.", true, true)),
+                ("axis", enum_p("Mirror axis.", &["X", "Y", "Z", "0", "1", "2"], "X", "X")),
+                ("use_clip", bool_p("Mirror modifier clip option.", false, false)),
+                ("use_mirror_merge", bool_p("Weld mirrored vertices at the threshold.", true, true)),
+                ("merge_threshold", number_p("Mirror merge distance.", "metres", 0.001, 0.0, 1000.0, 0.001)),
+                ("count", int_p("Array count.", "copies", 2, 1, 200, 3)),
+                ("offset", vec3_p("Array offset vector, or relative offset when use_relative_offset is true.", "metres", [1.0, 0.0, 0.0], -1000.0, 1000.0, [2.0, 0.0, 0.0])),
+                ("use_relative_offset", bool_p("Use relative offsets for an Array modifier.", true, false)),
+                ("thickness", number_p("Solidify thickness and Bevel offset.", "metres", 0.1, 0.0, 1000.0, 0.2)),
+                ("solidify_offset", number_p("Solidify offset (-1 inside, 0 centred, 1 outside).", "factor", -1.0, -1.0, 1.0, -1.0)),
+                ("segments", int_p("Bevel segment count.", "segments", 1, 1, 64, 1)),
+                ("angle_limit_deg", number_p("Bevel angle limit in Blender.", "degrees", 30.0, 0.0, 180.0, 30.0)),
+                ("levels", int_p("Subdivision Surface levels.", "levels", 1, 1, 6, 1)),
+            ], &[], json!({"name": "Cube", "type": "mirror", "axis": "X"}),
+        ),
+        tool(
+            "modifier_remove", "Remove a modifier",
+            "Remove a modifier by index or name; without either, the last modifier is removed. Blender equivalent: bpy.ops.object.modifier_remove. Use to discard a parametric edit. Returns the remaining stack and topology.",
+            false, true, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("index", int_p("Modifier stack index.", "indices", 0, 0, 1000, 0)),
+                ("modifier_name", text_p("Modifier name, alternative to index.", None, "Mirror")),
+            ], &[], json!({"name": "Cube", "index": 0}),
+        ),
+        tool(
+            "modifier_apply", "Apply a modifier",
+            "Permanently apply one modifier to the editable base mesh. Blender equivalent: bpy.ops.object.modifier_apply. Use when the parametric edit is final. Returns the rewritten topology and remaining stack.",
+            false, true, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("index", int_p("Modifier stack index to apply.", "indices", 0, 0, 1000, 0)),
+            ], &[], json!({"name": "Cube", "index": 0}),
+        ),
+        tool(
+            "material_set", "Set material properties",
+            "Set PBR base colour, roughness and metallic on a mesh. Blender equivalent: Principled BSDF material inputs. Use to finish a model visually. Returns the material summary.",
+            false, false, true,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("base_color", vec4_p("Linear RGBA base colour.", "linear RGBA", [0.72, 0.74, 0.78, 1.0], 0.0, 1.0, [0.8, 0.2, 0.2, 1.0])),
+                ("roughness", number_p("PBR roughness.", "0..1", 0.75, 0.0, 1.0, 0.5)),
+                ("metallic", number_p("PBR metallic.", "0..1", 0.0, 0.0, 1.0, 0.0)),
+            ], &[], json!({"name": "Cube", "base_color": [0.8, 0.2, 0.2, 1.0], "roughness": 0.5}),
+        ),
+        tool(
+            "material_generate_texture", "Generate a procedural texture",
+            "Generate a procedural checkerboard, value noise, wood, brick, gradient or scratches texture into an albedo, roughness or normal slot. Blender equivalent: procedural shader texture nodes. Use to add detail without external images. Returns the texture summary.",
+            false, false, false,
+            params![
+                ("id", id_p()), ("name", names_p()),
+                ("pattern", enum_p("Pattern to generate.", &["checkerboard", "value_noise", "wood", "brick", "gradient", "scratches"], "checkerboard", "checkerboard")),
+                ("size", int_p("Texture width and height.", "pixels", 256, 2, 4096, 64)),
+                ("scale", number_p("Pattern frequency multiplier.", "factor", 8.0, 0.01, 1000.0, 8.0)),
+                ("seed", int_p("Random seed for repeatable output.", "seed", 0, 0, 4_294_967_295, 7)),
+                ("slot", enum_p("Material slot to write.", &["albedo", "roughness", "normal"], "albedo", "albedo")),
+                ("color_a", vec4_p("First pattern colour as RGBA bytes.", "RGBA bytes", [0.0, 0.0, 0.0, 255.0], 0.0, 255.0, [30.0, 30.0, 30.0, 255.0])),
+                ("color_b", vec4_p("Second pattern colour as RGBA bytes.", "RGBA bytes", [255.0, 255.0, 255.0, 255.0], 0.0, 255.0, [220.0, 220.0, 220.0, 255.0])),
+            ], &[], json!({"name": "Cube", "pattern": "checkerboard", "size": 64, "slot": "albedo"}),
+        ),
+        tool(
+            "view_screenshot", "Capture the viewport",
+            "Capture a PNG viewport screenshot from a Blender-style numpad view (front, back, right, left, top, bottom, three_quarter) or the current view. Blender equivalent: a viewport screenshot or bpy.ops.render.opengl. Use to visually verify a model. Returns an image content block plus view metadata.",
+            true, false, true,
+            params![
+                ("view", enum_p("Numpad view name.", &["current", "front", "numpad1", "back", "numpad3", "right", "left", "top", "numpad7", "bottom", "three_quarter", "user"], "current", "numpad1")),
+                ("width", int_p("Image width.", "pixels", 512, 64, 2048, 256)),
+                ("height", int_p("Image height; defaults to width.", "pixels", 512, 64, 2048, 256)),
+                ("camera_target", vec3_p("Look-at point in Blender space.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+                ("target", vec3_p("Alias of camera_target.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+                ("camera_position", vec3_p("Camera eye in Blender space.", "metres", [4.0, -6.0, 3.0], -10000.0, 10000.0, [4.0, -6.0, 3.0])),
+                ("distance", number_p("Orbit distance when no eye is given.", "metres", 8.0, 0.5, 500.0, 8.0)),
+                ("yaw", number_p("Explicit renderer yaw override.", "radians", 0.0, -6.283185, 6.283185, 0.0)),
+                ("pitch", number_p("Explicit renderer pitch override.", "radians", 0.0, -1.5, 1.5, 0.0)),
+            ], &[], json!({"view": "numpad1", "width": 256, "height": 256}),
+        ),
+        tool(
+            "rig_create", "Create an armature",
+            "Create an empty armature object for skinning. Blender equivalent: bpy.ops.object.armature_add. Use before adding bones and binding a mesh. Returns the new armature id and bone list.",
+            false, false, false,
+            params![
+                ("name", text_p("Name for the new armature.", None, "Armature")),
+                ("location", vec3_p("Armature origin in Blender space.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+            ], &[], json!({"name": "Armature"}),
+        ),
+        tool(
+            "rig_add_bone", "Add a bone",
+            "Add a bone with a Blender-space head and tail, optionally parented to an existing bone. Blender equivalent: edit-bone creation via bpy.ops.armature.bone_primitive_add. Use to build a skeleton. Returns the bone index and armature summary.",
+            false, false, false,
+            params![
+                ("armature_id", id_p()),
+                ("armature", text_p("Armature name, alternative to armature_id.", None, "Armature")),
+                ("id", id_p()),
+                ("bone", text_p("Name for the new bone.", None, "Spine")),
+                ("bone_name", text_p("Alias of bone.", None, "Spine")),
+                ("parent", text_p("Parent bone name, if any.", None, "Root")),
+                ("parent_index", int_p("Parent bone index, alternative to parent.", "indices", 0, 0, 1000, 0)),
+                ("head", vec3_p("Bone head in Blender space.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+                ("tail", vec3_p("Bone tail in Blender space.", "metres", [0.0, 0.0, 1.0], -10000.0, 10000.0, [0.0, 0.0, 1.0])),
+            ], &[], json!({"armature": "Armature", "bone": "Spine", "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.0, 1.0]}),
+        ),
+        tool(
+            "rig_bind", "Bind a mesh to an armature",
+            "Bind a mesh to an armature using distance-envelope automatic weights with at most four bones per vertex. Blender equivalent: bpy.ops.object.parent_set(type='ARMATURE_AUTO'). Use after creating the skeleton. Returns the number of bound vertices.",
+            false, false, false,
+            params![
+                ("mesh_id", id_p()),
+                ("mesh", text_p("Mesh name, alternative to mesh_id.", None, "Cube")),
+                ("armature_id", id_p()),
+                ("armature", text_p("Armature name.", None, "Armature")),
+                ("max_weights", int_p("Maximum bones influencing each vertex.", "bones", 4, 1, 4, 4)),
+            ], &[], json!({"mesh": "Cube", "armature": "Armature", "max_weights": 4}),
+        ),
+        tool(
+            "rig_pose", "Pose or reset bones",
+            "Rotate or move a bone by name or index, or reset every bone to its rest pose. Blender equivalent: bone transforms in Pose Mode and bpy.ops.pose.armature_apply. Use to animate or inspect deformation. Returns the armature bone summary.",
+            false, false, false,
+            params![
+                ("armature_id", id_p()),
+                ("armature", text_p("Armature name, alternative to armature_id.", None, "Armature")),
+                ("id", id_p()),
+                ("bone", text_p("Bone name to pose.", None, "Spine")),
+                ("bone_index", int_p("Bone index, alternative to bone.", "indices", 0, 0, 1000, 0)),
+                ("rotation_euler", vec3_p("XYZ Euler rotation in Blender space.", "radians", [0.0, 0.0, 0.0], -6.283185, 6.283185, [0.0, 0.0, 0.3])),
+                ("rotation_quaternion", vec4_p("Quaternion alternative to rotation_euler.", "unit quaternion", [0.0, 0.0, 0.0, 1.0], -1.0, 1.0, [0.0, 0.0, 0.0, 1.0])),
+                ("location", vec3_p("Bone-local translation.", "metres", [0.0, 0.0, 0.0], -10000.0, 10000.0, [0.0, 0.0, 0.0])),
+                ("reset", bool_p("Reset all bones instead of posing one.", false, false)),
+            ], &[], json!({"armature": "Armature", "bone": "Spine", "rotation_euler": [0.0, 0.0, 0.3]}),
+        ),
+        tool(
+            "run_operations", "Run an atomic batch",
+            "Run several tools in order as a single atomic operation and one undo step. Blender equivalent: a Python bpy script wrapped in one undo push. Use for repeatable multi-step modeling. Returns each step's summary and the final mesh.",
+            false, false, false,
+            params![
+                ("operations", json!({"type": "array", "description": "Array of {tool, arguments} objects; tool must not be run_operations. Unit: tool calls. Default: required. Range: 1..100. Example: [{\"tool\":\"object_get_info\",\"arguments\":{\"name\":\"Cube\"}}].", "items": {"type": "object", "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}, "required": ["tool"], "additionalProperties": false}, "minItems": 1, "maxItems": 100, "examples": [[{"tool": "object_get_info", "arguments": {"name": "Cube"}}]]})),
+            ], &["operations"],
+            json!({"operations": [{"tool": "object_get_info", "arguments": {"name": "Cube"}}]}),
+        ),
     ]
+}
+
+fn resource_definitions() -> Vec<Value> {
+    vec![json!({
+        "uri": "forge://guide/modeling",
+        "name": "Forge modeling guide",
+        "description": "Short Blender-style modeling loop, selection methods and operator equivalents.",
+        "mimeType": "text/markdown",
+    })]
 }
 
 async fn call_tool(params: Value, tx: &CommandSender) -> Result<Value, (i64, String)> {
@@ -719,48 +747,15 @@ async fn call_tool(params: Value, tx: &CommandSender) -> Result<Value, (i64, Str
         return Err((-32602, "tool arguments must be an object".into()));
     }
 
-    let known = [
-        "get_scene_hierarchy",
-        "transform_object",
-        "modify_mesh",
-        "apply_material",
-        "generate_procedural_texture",
-        "render_viewport_snapshot",
-        "clear_scene",
-        "duplicate_node",
-        "set_camera",
-        "create_mesh_from_faces",
-        "get_mesh_topology",
-        "extrude_faces",
-        "inset_faces",
-        "weld_vertices",
-        "flip_normals",
-        "bevel_mesh",
-        "create_armature",
-        "add_bone",
-        "auto_bind_skin",
-        "set_bone_pose",
-        "get_armature_info",
-        "reset_pose",
-        "get_scene_info",
-        "get_modeling_guide",
-        "set_dimensions",
-        "get_object_info",
-        "delete_object",
-        "rename_object",
-        "set_object_visibility",
-        "select_object",
-        "apply_modifier",
-        "set_material_preset",
-        "create_light",
-        "set_light",
-        "get_viewport_info",
-        "focus_selection",
-        "undo",
-        "redo",
-    ];
+    let definitions = tool_definitions();
+    let known: Vec<&str> = definitions
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
     if !known.contains(&name.as_str()) {
-        return Ok(tool_error(&format!("Unknown tool: {name}")));
+        return Ok(tool_error(&format!(
+            "Unknown tool \"{name}\". Call tools/list for the 35 available tools."
+        )));
     }
 
     let cmd_id = NEXT_COMMAND_ID.fetch_add(1, Ordering::Relaxed);
@@ -773,25 +768,27 @@ async fn call_tool(params: Value, tx: &CommandSender) -> Result<Value, (i64, Str
     };
 
     if tx.send(command).is_err() {
-        return Ok(tool_error("Render thread is not available (application closed?)"));
+        return Ok(tool_error("Render thread is not available (application closed?); restart Forge and call scene_get_info."));
     }
 
     match reply_rx.await {
         Ok(Ok(value)) => {
-            // Tools that already return an MCP content array (e.g. screenshots)
-            // are passed through so image blocks survive unchanged.
             if value.get("content").is_some() {
                 Ok(value)
             } else {
+                let summary = value
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Tool completed.");
                 Ok(json!({
-                    "content": [{ "type": "text", "text": serialize_text(&value) }],
+                    "content": [{ "type": "text", "text": format!("{summary}\n{}", serialize_text(&value)) }],
                     "structuredContent": value,
                     "isError": false
                 }))
             }
         }
         Ok(Err(message)) => Ok(tool_error(&message)),
-        Err(_) => Ok(tool_error("Render thread dropped the request")),
+        Err(_) => Ok(tool_error("Render thread dropped the request; call scene_get_info to check the connection.")),
     }
 }
 
@@ -810,6 +807,7 @@ fn serialize_text(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::ipc::channel;
+    use crate::scene::{History, Scene};
 
     fn tx() -> CommandSender {
         channel().0
@@ -822,24 +820,66 @@ mod tests {
         assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(response["result"]["serverInfo"]["name"], "forge-mcp");
         assert_eq!(response["result"]["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(response["result"]["capabilities"]["resources"]["listChanged"], false);
     }
 
     #[tokio::test]
-    async fn tools_list_advertises_phase_one_tools() {
+    async fn tools_list_advertises_grouped_tools() {
         let response = dispatch(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &tx())
             .await
             .unwrap();
-        let names: Vec<&str> = response["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap())
-            .collect();
-        assert!(names.contains(&"get_scene_hierarchy"));
-        assert!(names.contains(&"create_mesh_from_faces"));
-        assert!(names.contains(&"transform_object"));
-        assert!(names.contains(&"undo"));
-        assert!(names.contains(&"redo"));
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 35, "expected 35 tools, got {names:?}");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "duplicate tools: {names:?}");
+        for name in [
+            "scene_get_info", "object_create", "mesh_extrude_region", "modifier_add",
+            "material_set", "view_screenshot", "rig_create", "run_operations",
+        ] {
+            assert!(names.contains(&name), "missing tool {name}");
+        }
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let description = tool["description"].as_str().unwrap();
+            let sentences: Vec<&str> = description.split(". ").filter(|s| !s.is_empty()).collect();
+            assert!(sentences.len() <= 4, "{name} has {} sentences", sentences.len());
+            assert!(description.contains("Blender equivalent"), "{name} lacks a Blender equivalent");
+            assert!(tool["title"].is_string(), "{name} lacks a title");
+            assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{name} lacks annotations");
+            assert!(tool["outputSchema"]["properties"]["summary"].is_object(), "{name} lacks outputSchema");
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name} schema");
+            let properties = schema["properties"].as_object().unwrap();
+            for required in schema["required"].as_array().unwrap() {
+                assert!(properties.contains_key(required.as_str().unwrap()), "{name} required missing from properties");
+            }
+            for (key, prop) in properties {
+                let text = prop["description"].as_str().unwrap_or_default();
+                assert!(text.contains("Example:"), "{name}.{key} lacks an example");
+                assert!(prop["type"].is_string(), "{name}.{key} lacks a type");
+            }
+            assert!(tool["example"].is_object(), "{name} lacks an example input");
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_list_includes_modeling_guide() {
+        let response = dispatch(r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#, &tx())
+            .await
+            .unwrap();
+        let resources = response["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources[0]["uri"], "forge://guide/modeling");
+        let response = dispatch(
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"forge://guide/modeling"}}"#,
+            &tx(),
+        )
+        .await
+        .unwrap();
+        let text = response["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.lines().count() < 40);
     }
 
     #[tokio::test]
@@ -858,5 +898,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response["error"]["code"], -32601);
+    }
+
+    fn setup(tool: &str, scene: &mut Scene, history: &mut History) {
+        let texture_limit = 4096;
+        let _ = crate::api::dispatch(scene, history, texture_limit, "object_create", &json!({"primitive": "cube", "name": "Cube"}));
+        let select_faces = |scene: &mut Scene, history: &mut History| {
+            let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "face", "by": "all"}));
+        };
+        match tool {
+            "mesh_extrude_region" | "mesh_inset" => {
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "face", "by": "none"}));
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "face", "by": "index", "indices": [0]}));
+            }
+            "mesh_dissolve" | "mesh_delete" | "mesh_subdivide" | "mesh_normals" | "mesh_shade" => select_faces(scene, history),
+            "mesh_bevel" => {
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "edge", "by": "all"}));
+            }
+            "mesh_bridge_edge_loops" | "mesh_fill" => {
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "face", "by": "none"}));
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "face", "by": "index", "indices": [0, 1]}));
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_delete", &json!({"name": "Cube", "mode": "faces"}));
+                let _ = crate::api::dispatch(scene, history, texture_limit, "mesh_select", &json!({"name": "Cube", "mode": "edge", "by": "boundary"}));
+            }
+            "modifier_remove" | "modifier_apply" => {
+                let _ = crate::api::dispatch(scene, history, texture_limit, "modifier_add", &json!({"name": "Cube", "type": "mirror"}));
+            }
+            "rig_add_bone" | "rig_bind" | "rig_pose" => {
+                let _ = crate::api::dispatch(scene, history, texture_limit, "rig_create", &json!({"name": "Armature"}));
+                let _ = crate::api::dispatch(scene, history, texture_limit, "rig_add_bone", &json!({"armature": "Armature", "bone": "Spine", "head": [0.0, 0.0, 0.0], "tail": [0.0, 0.0, 1.0]}));
+                select_faces(scene, history);
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_tool_example_runs() {
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            if name == "view_screenshot" {
+                continue; // Needs a GPU frame; exercised by the app, not unit tests.
+            }
+            let mut scene = Scene::new();
+            let mut history = History::default();
+            setup(name, &mut scene, &mut history);
+            let arguments = tool["example"].clone();
+            let result = crate::api::dispatch(
+                &mut scene,
+                &mut history,
+                4096,
+                name,
+                &arguments,
+            );
+            assert!(result.is_ok(), "{name} example failed: {:?}", result.err());
+            let value = result.unwrap();
+            assert_eq!(value["ok"], true, "{name} example did not return ok: {value}");
+        }
     }
 }

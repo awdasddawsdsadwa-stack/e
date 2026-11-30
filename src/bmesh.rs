@@ -313,9 +313,9 @@ impl BMesh {
         };
 
         let (start_face, start_corner) = incidences[0];
-        let mut forward = vec![(start_face, start_corner)];
         let mut seen = HashSet::new();
         seen.insert(start_face);
+        let mut forward = vec![(start_face, start_corner)];
         let mut current = (start_face, start_corner);
         loop {
             let face = &self.faces[current.0];
@@ -332,8 +332,6 @@ impl BMesh {
         }
 
         let mut backward = Vec::new();
-        let mut seen_back = HashSet::new();
-        seen_back.insert(start_face);
         let mut current = (start_face, start_corner);
         loop {
             let face = &self.faces[current.0];
@@ -343,9 +341,10 @@ impl BMesh {
             let Some(g) = other_face(prev_edge, current.0) else {
                 break;
             };
-            if !seen_back.insert(g) {
+            if seen.contains(&g) {
                 break;
             }
+            seen.insert(g);
             let Some(c) = corner_in(g, vert) else { break };
             backward.push((g, c));
             current = (g, c);
